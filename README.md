@@ -26,11 +26,23 @@ go install github.com/Camil-H/cli-agent-lint@latest
 brew install Camil-H/tap/cli-agent-lint
 ```
 
-**Debian / Ubuntu** (.deb from GitHub Releases)
+**Debian / Ubuntu** (apt repo)
+
+One-time setup — add the signing key and repository:
 
 ```bash
-curl -LO https://github.com/Camil-H/cli-agent-lint/releases/latest/download/cli-agent-lint_linux_amd64.deb
-sudo dpkg -i cli-agent-lint_linux_amd64.deb
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://camilharoune.com/apt/pubkey.gpg \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/cli-agent-lint.gpg
+echo "deb [signed-by=/etc/apt/keyrings/cli-agent-lint.gpg] https://camilharoune.com/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/cli-agent-lint.list
+```
+
+Install (and pick up future updates with `apt upgrade`):
+
+```bash
+sudo apt-get update
+sudo apt-get install cli-agent-lint
 ```
 
 **Binary** — download from [GitHub Releases](https://github.com/Camil-H/cli-agent-lint/releases).

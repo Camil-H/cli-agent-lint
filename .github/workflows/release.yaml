@@ -52,3 +52,56 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAP_GITHUB_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+
+  apt-publish:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install aptly
+        run: sudo apt-get update && sudo apt-get install -y aptly
+
+      - name: Import GPG signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.gnupg && chmod 700 ~/.gnupg
+          printf 'pinentry-mode loopback\n' >~/.gnupg/gpg.conf
+          printf 'allow-loopback-pinentry\n' >~/.gnupg/gpg-agent.conf
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+
+      - name: Download .deb assets from release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist-debs
+          gh release download "$GITHUB_REF_NAME" --pattern '*.deb' --dir dist-debs --repo "$GITHUB_REPOSITORY"
+
+      - name: Checkout pages repo
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: Camil-H/camil-h.github.io
+          path: pages
+          ssh-key: ${{ secrets.PAGES_DEPLOY_KEY }}
+
+      - name: Build and publish apt repo
+        env:
+          APT_DEBS_DIR: ${{ github.workspace }}/dist-debs
+          APT_OUTPUT_DIR: ${{ github.workspace }}/pages/apt
+          APT_HISTORY_DIR: ${{ github.workspace }}/pages/apt
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+        run: scripts/apt-publish.sh
+
+      - name: Commit and push to pages repo
+        working-directory: pages
+        run: |
+          git config user.name "cli-agent-lint release bot"
+          git config user.email "ops@blitzwincash.com"
+          git add apt
+          if git diff --cached --quiet; then
+            echo "no apt changes to publish"
+            exit 0
+          fi
+          git commit -m "apt: publish cli-agent-lint $GITHUB_REF_NAME"
+          git push
