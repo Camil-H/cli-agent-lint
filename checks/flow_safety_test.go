@@ -984,3 +984,21 @@ func TestDetectPrompt_InlinePromptFollowedByOutput(t *testing.T) {
 		}
 	}
 }
+
+func TestFS4_PackageTokensAreNotAuth(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "brew",
+		FullPath: []string{"brew"},
+		RawHelp:  "Perform a substring search of cask tokens and formula names for text.",
+	}
+	result := newCheckFS4().Run(context.Background(), makeInput(root))
+	if result.Status != StatusSkip {
+		t.Errorf("'cask tokens' is not auth; expected skip, got %s: %s", result.Status, result.Detail)
+	}
+
+	root.RawHelp = "Authenticate with a personal access token."
+	result = newCheckFS4().Run(context.Background(), makeInput(root))
+	if result.Status == StatusSkip {
+		t.Errorf("credential token text should make FS-4 applicable, got skip")
+	}
+}

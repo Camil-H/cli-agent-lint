@@ -73,6 +73,8 @@ func runCheck(opts *GlobalOptions, args []string, f *checkFlags) error {
 	progressFn := func(phase string, current, total int, detail string) {
 		if phase == "discovery" {
 			out.Diag("Discovering command tree...")
+		} else if phase == "discovery-sampled" {
+			out.Diag("Note: %s; results cover a sample of this CLI.", detail)
 		} else if phase == "checks" && total > 0 {
 			out.Diag("Running checks... [%d/%d] %s", current, total, detail)
 		}

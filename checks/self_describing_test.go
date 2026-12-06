@@ -1060,3 +1060,21 @@ func stubInput(root *discovery.Command, r *fsStubRunner) *Input {
 func simpleRoot() *discovery.Command {
 	return &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}}
 }
+
+func TestSD8_CountsSampledOutSubcommands(t *testing.T) {
+	subs := make([]*discovery.Command, 5)
+	for i := range subs {
+		name := fmt.Sprintf("cmd%d", i)
+		subs[i] = &discovery.Command{Name: name, FullPath: []string{"mycli", name}}
+	}
+	root := &discovery.Command{
+		Name:               "mycli",
+		FullPath:           []string{"mycli"},
+		Subcommands:        subs,
+		OmittedSubcommands: 30,
+	}
+	result := newCheckSD8().Run(context.Background(), makeInput(root))
+	if result.Status != StatusFail || !strings.Contains(result.Detail, "35 subcommands") {
+		t.Errorf("expected fail counting 35 subcommands, got %s: %s", result.Status, result.Detail)
+	}
+}
