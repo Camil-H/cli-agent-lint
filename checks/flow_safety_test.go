@@ -929,3 +929,37 @@ func TestFS6_Timeouts(t *testing.T) {
 		t.Errorf("expected fail on bad-subcommand timeout, got %s: %s", res.Status, res.Detail)
 	}
 }
+
+func TestStreamEndsInPrompt_TrailingAngleBracket(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"sqlite> ", true},
+		{"> ", true},
+		{"Usage: x get <id>", false},
+		{"Usage: x get <id>\n", false},
+		{"Enter value: ", true},
+	}
+	for _, tc := range cases {
+		if got := streamEndsInPrompt([]byte(tc.out)); got != tc.want {
+			t.Errorf("streamEndsInPrompt(%q) = %v, want %v", tc.out, got, tc.want)
+		}
+	}
+}
+
+func TestSD2_TimeoutFails(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckSD2().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail || !strings.Contains(res.Detail, "timed out") {
+		t.Errorf("expected fail with timed out detail, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD7_TimeoutSkips(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckSD7().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip on timeout, got %s: %s", res.Status, res.Detail)
+	}
+}

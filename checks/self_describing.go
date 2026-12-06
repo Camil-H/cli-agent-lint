@@ -211,6 +211,9 @@ func (c *checkSD2) Run(ctx context.Context, input *Input) *Result {
 	if err != nil {
 		return ErrorResult(c, fmt.Errorf("running --version: %w", err))
 	}
+	if result.TimedOut {
+		return FailResult(c, "--version timed out — an agent checking the tool version would hang")
+	}
 
 	output := result.StdoutStr()
 	if output == "" {
@@ -561,6 +564,9 @@ func (c *checkSD7) Run(ctx context.Context, input *Input) *Result {
 	})
 	if err != nil {
 		return ErrorResult(c, fmt.Errorf("running nonexistent subcommand: %w", err))
+	}
+	if result.TimedOut {
+		return SkipResult(c, "invalid subcommand timed out; no error output to evaluate (FS-6 reports the hang)")
 	}
 
 	combined := result.StdoutStr() + "\n" + result.StderrStr()

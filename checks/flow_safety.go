@@ -176,7 +176,15 @@ func streamEndsInPrompt(raw []byte) bool {
 		return true
 	}
 	endsWithNewline := bytes.HasSuffix(bytes.TrimRight(raw, " \t"), []byte("\n"))
-	return !endsWithNewline && promptTrailerRe.Match(lastLine)
+	if endsWithNewline || !promptTrailerRe.Match(lastLine) {
+		return false
+	}
+	// A trailing ">" is a prompt marker ("> ", "sqlite>") only when the line
+	// has no "<"; otherwise it closes a placeholder such as "x get <id>".
+	if bytes.HasSuffix(bytes.TrimRight(lastLine, " \t"), []byte(">")) && bytes.Contains(lastLine, []byte("<")) {
+		return false
+	}
+	return true
 }
 
 // detectPrompt reports whether res looks like the command prompted for input.
