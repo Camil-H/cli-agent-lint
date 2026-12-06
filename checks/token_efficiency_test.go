@@ -2,6 +2,7 @@ package checks
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Camil-H/cli-agent-lint/discovery"
@@ -167,11 +168,12 @@ func TestBuildJSONFlagArg(t *testing.T) {
 		{"json flag", &discovery.Flag{Name: "json"}, "--json"},
 		{"output flag", &discovery.Flag{Name: "output"}, "--output=json"},
 		{"format flag", &discovery.Flag{Name: "format"}, "--format=json"},
+		{"short-only flag", &discovery.Flag{ShortName: "o"}, "-o json"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildJSONFlagArg(tt.flag)
+			got := strings.Join(buildJSONFlagArg(tt.flag), " ")
 			if got != tt.expected {
 				t.Errorf("expected %s, got %s", tt.expected, got)
 			}
@@ -271,7 +273,7 @@ func TestTE2_PassWithPipeInHelp(t *testing.T) {
 	}
 }
 
-func TestTE2_PassNoDataInputCommands(t *testing.T) {
+func TestTE2_SkipNoDataInputCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -284,8 +286,8 @@ func TestTE2_PassNoDataInputCommands(t *testing.T) {
 	check := newCheckTE2()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no data-input commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no data-input commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -538,7 +540,7 @@ func TestTE4_Metadata(t *testing.T) {
 
 // TE-5: Pagination support (passive check)
 
-func TestTE5_PassNoListCommands(t *testing.T) {
+func TestTE5_SkipNoListCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -551,8 +553,8 @@ func TestTE5_PassNoListCommands(t *testing.T) {
 	check := newCheckTE5()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no list commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no list commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -622,7 +624,7 @@ func TestTE5_FailMissingPagination(t *testing.T) {
 }
 
 func TestTE5_PassWithVariousPaginationFlags(t *testing.T) {
-	paginationFlags := []string{"page-size", "page", "per-page", "limit", "cursor", "offset", "page-all", "paginate", "all"}
+	paginationFlags := []string{"page-size", "page", "per-page", "limit", "cursor", "offset", "page-all", "paginate", "max-items", "max-results", "page-token", "next-token", "starting-token", "top"}
 
 	for _, flagName := range paginationFlags {
 		t.Run(flagName, func(t *testing.T) {
@@ -833,7 +835,7 @@ func TestTE6_PassWithFilterInHelp(t *testing.T) {
 	}
 }
 
-func TestTE6_PassNoListCommands(t *testing.T) {
+func TestTE6_SkipNoListCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -846,8 +848,8 @@ func TestTE6_PassNoListCommands(t *testing.T) {
 	check := newCheckTE6()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no list commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no list commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -936,8 +938,11 @@ func TestTE7_WarnMediumHelp(t *testing.T) {
 	}
 	check := newCheckTE7()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusFail {
-		t.Errorf("expected fail (warn-severity) for 50KB help, got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusPass {
+		t.Errorf("expected pass with advisory for 50KB help, got %s: %s", result.Status, result.Detail)
+	}
+	if !strings.Contains(result.Detail, "consider trimming") {
+		t.Errorf("expected advisory detail, got %q", result.Detail)
 	}
 }
 
@@ -985,15 +990,15 @@ func TestTE8_PassWithFormatShortEnum(t *testing.T) {
 	}
 }
 
-func TestTE8_PassNoDataCommands(t *testing.T) {
+func TestTE8_SkipNoDataCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
 	}
 	check := newCheckTE8()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusPass {
-		t.Errorf("expected pass (no data commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected skip (no data commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -1009,5 +1014,159 @@ func TestTE8_FailNoConciseFlag(t *testing.T) {
 	result := check.Run(context.Background(), makeInput(root))
 	if result.Status != StatusFail {
 		t.Errorf("expected fail for missing concise flag, got %s: %s", result.Status, result.Detail)
+	}
+}
+
+// Regression tests from the 2026-12 check audit.
+
+func rootWithFlags(flags ...*discovery.Flag) *discovery.Command {
+	return &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, Flags: flags}
+}
+
+func TestTE1_FormatContext(t *testing.T) {
+	tests := []struct {
+		name string
+		flag *discovery.Flag
+		pass bool
+	}{
+		{"output file mentioning out.json", &discovery.Flag{Name: "output", ValueType: "FILE", Description: "Write results to FILE (e.g. out.json)"}, false},
+		{"output path without type", &discovery.Flag{Name: "output", Description: "Write the report to out.json"}, false},
+		{"output-format enum", &discovery.Flag{Name: "output-format", EnumValues: []string{"json", "text"}}, true},
+		{"output-format description", &discovery.Flag{Name: "output-format", Description: "One of: json, text"}, true},
+		{"format description", &discovery.Flag{Name: "format", Description: "Output format (json|yaml)"}, true},
+		{"short-only -o enum", &discovery.Flag{ShortName: "o", EnumValues: []string{"json", "text"}}, true},
+		{"-o meaning overwrite", &discovery.Flag{Name: "overwrite", ShortName: "o", Description: "Overwrite json files"}, false},
+		{"json-output bool", &discovery.Flag{Name: "json-output", Description: "Emit machine-readable output"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := newCheckTE1().Run(context.Background(), makeInput(rootWithFlags(tt.flag)))
+			want := StatusFail
+			if tt.pass {
+				want = StatusPass
+			}
+			if res.Status != want {
+				t.Errorf("expected %s, got %s: %s", want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestTE1_ShortOnlyDetail(t *testing.T) {
+	res := newCheckTE1().Run(context.Background(), makeInput(rootWithFlags(&discovery.Flag{ShortName: "o", EnumValues: []string{"json"}})))
+	if res.Status != StatusPass || !strings.Contains(res.Detail, "-o") || strings.Contains(res.Detail, "--\"") || strings.Contains(res.Detail, "-- ") {
+		t.Errorf("expected detail naming -o, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestTE2_PipelineIsNotPipe(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		RawHelp:  "Usage: mycli\n\nManage CI pipelines.",
+		Subcommands: []*discovery.Command{
+			{Name: "create", FullPath: []string{"mycli", "create"}, IsMutating: true, RawHelp: "Create a pipeline"},
+		},
+	}
+	res := newCheckTE2().Run(context.Background(), makeInput(root))
+	if res.Status != StatusFail {
+		t.Errorf("\"pipeline\" must not count as pipe support; got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestTE3_ColorVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		root *discovery.Command
+		pass bool
+	}{
+		{"negatable color", rootWithFlags(&discovery.Flag{Name: "color", Negatable: true}), true},
+		{"no-ansi", rootWithFlags(&discovery.Flag{Name: "no-ansi"}), true},
+		{"no-colour", rootWithFlags(&discovery.Flag{Name: "no-colour"}), true},
+		{"monochrome", rootWithFlags(&discovery.Flag{Name: "monochrome"}), true},
+		{"colour with when", rootWithFlags(&discovery.Flag{Name: "colour", Description: "When to use colour: never, auto, always"}), true},
+		{"color enum", rootWithFlags(&discovery.Flag{Name: "color", EnumValues: []string{"auto", "never"}}), true},
+		{"domain color flag", rootWithFlags(&discovery.Flag{Name: "color", Description: "Highlight color for labels"}), false},
+		{"[no-]color in help", &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, RawHelp: "  --[no-]color  Colorize output"}, true},
+		{"--no-ansi in help", &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, RawHelp: "  --no-ansi  Disable ANSI output"}, true},
+		{"NO_COLOR in help", &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, RawHelp: "Respects NO_COLOR."}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := newCheckTE3().Run(context.Background(), makeInput(tt.root))
+			want := StatusFail
+			if tt.pass {
+				want = StatusPass
+			}
+			if res.Status != want {
+				t.Errorf("expected %s, got %s: %s", want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestTE4_QuietVariants(t *testing.T) {
+	tests := []struct {
+		name string
+		root *discovery.Command
+		pass bool
+	}{
+		{"-q means query", rootWithFlags(&discovery.Flag{Name: "query", ShortName: "q", Description: "Filter expression"}), false},
+		{"short-only -q quiet", rootWithFlags(&discovery.Flag{ShortName: "q", Description: "Quiet mode"}), true},
+		{"quiet on subcommand", &discovery.Command{
+			Name:     "mycli",
+			FullPath: []string{"mycli"},
+			Subcommands: []*discovery.Command{
+				{Name: "list", FullPath: []string{"mycli", "list"}, Flags: []*discovery.Flag{{Name: "quiet"}}},
+			},
+		}, true},
+		{"-q query in help", &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, RawHelp: "  -q, --query string  Filter"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := newCheckTE4().Run(context.Background(), makeInput(tt.root))
+			want := StatusFail
+			if tt.pass {
+				want = StatusPass
+			}
+			if res.Status != want {
+				t.Errorf("expected %s, got %s: %s", want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestTE5_AllIsNotPagination(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "list", FullPath: []string{"mycli", "list"}, IsListLike: true, Flags: []*discovery.Flag{{Name: "all", Description: "Show all namespaces"}}},
+		},
+	}
+	res := newCheckTE5().Run(context.Background(), makeInput(root))
+	if res.Status != StatusFail {
+		t.Errorf("--all must not count as pagination; got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestTE8_ConciseInOutputFlagDescription(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Flags:    []*discovery.Flag{{Name: "format", Description: "Output format: json|brief"}},
+		Subcommands: []*discovery.Command{
+			{Name: "list", FullPath: []string{"mycli", "list"}, IsListLike: true},
+		},
+	}
+	res := newCheckTE8().Run(context.Background(), makeInput(root))
+	if res.Status != StatusPass {
+		t.Errorf("expected pass for brief in --format description, got %s: %s", res.Status, res.Detail)
+	}
+
+	root.Flags = []*discovery.Flag{{Name: "format", Description: "Output format: json|text (shortcuts available)"}}
+	res = newCheckTE8().Run(context.Background(), makeInput(root))
+	if res.Status != StatusFail {
+		t.Errorf("\"shortcuts\" must not count as short; got %s: %s", res.Status, res.Detail)
 	}
 }

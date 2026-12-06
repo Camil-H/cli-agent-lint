@@ -30,6 +30,7 @@ type jsonSummary struct {
 	Pass  int `json:"pass"`
 	Warn  int `json:"warn"`
 	Fail  int `json:"fail"`
+	Info  int `json:"info"`
 	Skip  int `json:"skip"`
 	Error int `json:"error"`
 }
@@ -71,6 +72,7 @@ func (f *JSONFormatter) Format(w io.Writer, r *Report) error {
 			Pass:  summary.Pass,
 			Warn:  summary.Warn,
 			Fail:  summary.Fail,
+			Info:  summary.Info,
 			Skip:  summary.Skip,
 			Error: summary.Error,
 		},

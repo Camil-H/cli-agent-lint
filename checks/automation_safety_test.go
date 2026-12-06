@@ -35,7 +35,7 @@ func TestSA1_SkipNilTree(t *testing.T) {
 	}
 }
 
-func TestSA1_PassNoDestructiveCommands(t *testing.T) {
+func TestSA1_SkipNoDestructiveCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -48,8 +48,8 @@ func TestSA1_PassNoDestructiveCommands(t *testing.T) {
 	check := newCheckSA1()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no destructive commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no destructive commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -262,7 +262,7 @@ func TestFileArgFlag_Detection(t *testing.T) {
 		cmd := &discovery.Command{
 			Name: "upload",
 			Flags: []*discovery.Flag{
-				{Name: "file", Description: "Path to the file"},
+				{Name: "file", ValueType: "string", Description: "Path to the file"},
 			},
 		}
 		if makeIdxFor(cmd).FileArgFlag(cmd) == "" {
@@ -270,15 +270,47 @@ func TestFileArgFlag_Detection(t *testing.T) {
 		}
 	})
 
-	t.Run("has path in description", func(t *testing.T) {
+	// Descriptions are not evidence: only the flag name counts.
+	t.Run("path only in description is ignored", func(t *testing.T) {
 		cmd := &discovery.Command{
 			Name: "upload",
 			Flags: []*discovery.Flag{
-				{Name: "input", Description: "The file path to upload"},
+				{Name: "input", ValueType: "string", Description: "The file path to upload"},
 			},
 		}
-		if makeIdxFor(cmd).FileArgFlag(cmd) == "" {
-			t.Error("expected FileArgFlag to return non-empty for path in description")
+		if got := makeIdxFor(cmd).FileArgFlag(cmd); got != "" {
+			t.Errorf("expected no file flag from description alone, got %q", got)
+		}
+	})
+
+	// Regressions from the audit: none of these take a file path.
+	for _, tc := range []struct {
+		name string
+		flag *discovery.Flag
+	}{
+		{"bool --force mentioning files", &discovery.Flag{Name: "force", Description: "ignore nonexistent files"}},
+		{"bool --file without value", &discovery.Flag{Name: "file", Description: "treat input as a file"}},
+		{"--profile", &discovery.Flag{Name: "profile", ValueType: "string", Description: "profile from config file"}},
+		{"--direction", &discovery.Flag{Name: "direction", ValueType: "string", Description: "sort direction"}},
+		{"--config-file", &discovery.Flag{Name: "config-file", ValueType: "FILE", Description: "Configuration file"}},
+		{"--kubeconfig", &discovery.Flag{Name: "kubeconfig", ValueType: "string", Description: "Path to the kubeconfig file"}},
+		{"--config-dir", &discovery.Flag{Name: "config-dir", ValueType: "string", Description: "config dir"}},
+	} {
+		t.Run("rejects "+tc.name, func(t *testing.T) {
+			cmd := &discovery.Command{Name: "sync", Flags: []*discovery.Flag{tc.flag}}
+			if got := makeIdxFor(cmd).FileArgFlag(cmd); got != "" {
+				t.Errorf("expected no file flag, got %q", got)
+			}
+		})
+	}
+
+	t.Run("token match on compound name", func(t *testing.T) {
+		cmd := &discovery.Command{
+			Name:  "export",
+			Flags: []*discovery.Flag{{Name: "output_path", ValueType: "PATH"}},
+		}
+		if got := makeIdxFor(cmd).FileArgFlag(cmd); got != "output_path" {
+			t.Errorf("expected output_path, got %q", got)
 		}
 	})
 
@@ -286,7 +318,7 @@ func TestFileArgFlag_Detection(t *testing.T) {
 		cmd := &discovery.Command{
 			Name: "scan",
 			Flags: []*discovery.Flag{
-				{Name: "directory", Description: "The dir to scan"},
+				{Name: "directory", ValueType: "DIR", Description: "The dir to scan"},
 			},
 		}
 		if makeIdxFor(cmd).FileArgFlag(cmd) == "" {
@@ -298,7 +330,7 @@ func TestFileArgFlag_Detection(t *testing.T) {
 		cmd := &discovery.Command{
 			Name: "deploy",
 			InheritedFlags: []*discovery.Flag{
-				{Name: "config-file", Description: "Configuration file"},
+				{Name: "input-file", ValueType: "FILE", Description: "Input file"},
 			},
 		}
 		if makeIdxFor(cmd).FileArgFlag(cmd) == "" {
@@ -336,7 +368,7 @@ func TestFindFileCommands(t *testing.T) {
 				Name:     "upload",
 				FullPath: []string{"mycli", "upload"},
 				Flags: []*discovery.Flag{
-					{Name: "file", Description: "File to upload"},
+					{Name: "file", ValueType: "string", Description: "File to upload"},
 				},
 			},
 		},
@@ -364,7 +396,7 @@ func TestFileArgFlag(t *testing.T) {
 		cmd := &discovery.Command{
 			Name: "upload",
 			Flags: []*discovery.Flag{
-				{Name: "file", Description: "Path to file"},
+				{Name: "file", ValueType: "string", Description: "Path to file"},
 			},
 		}
 		got := makeIdxFor(cmd).FileArgFlag(cmd)
@@ -486,7 +518,7 @@ func TestFindStringInputCommand(t *testing.T) {
 
 // SA-4: Dry-run support (passive check)
 
-func TestSA4_PassNoMutatingCommands(t *testing.T) {
+func TestSA4_SkipNoDestructiveCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -499,8 +531,8 @@ func TestSA4_PassNoMutatingCommands(t *testing.T) {
 	check := newCheckSA4()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no mutating commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no mutating commands), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -520,7 +552,7 @@ func TestSA4_PassAllMutatingHaveDryRun(t *testing.T) {
 			{
 				Name:       "delete",
 				FullPath:   []string{"mycli", "delete"},
-				IsMutating: true,
+				IsMutating: true, IsDestructive: true,
 				Flags: []*discovery.Flag{
 					{Name: "dry-run", Description: "Simulate deletion"},
 				},
@@ -579,9 +611,9 @@ func TestSA4_PassWithAlternateDryRunNames(t *testing.T) {
 				FullPath: []string{"mycli"},
 				Subcommands: []*discovery.Command{
 					{
-						Name:       "create",
-						FullPath:   []string{"mycli", "create"},
-						IsMutating: true,
+						Name:       "delete",
+						FullPath:   []string{"mycli", "delete"},
+						IsMutating: true, IsDestructive: true,
 						Flags: []*discovery.Flag{
 							{Name: flagName, Description: "Simulate"},
 						},
@@ -618,7 +650,7 @@ func TestSA4_Metadata(t *testing.T) {
 
 // SA-5: Idempotency indicators
 
-func TestSA5_PassNoMutating(t *testing.T) {
+func TestSA5_SkipNoMutating(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -628,8 +660,8 @@ func TestSA5_PassNoMutating(t *testing.T) {
 	}
 	check := newCheckSA5()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusPass {
-		t.Errorf("expected pass (no mutating), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected skip (no mutating), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -664,7 +696,7 @@ func TestSA5_FailCreateWithoutIdempotency(t *testing.T) {
 	}
 }
 
-func TestSA5_PassDeleteOnly(t *testing.T) {
+func TestSA5_SkipDeleteOnly(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -674,8 +706,8 @@ func TestSA5_PassDeleteOnly(t *testing.T) {
 	}
 	check := newCheckSA5()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusPass {
-		t.Errorf("expected pass (delete is inherently idempotent), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected skip (delete is inherently idempotent), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -713,14 +745,89 @@ func TestSA6_FailMutatingOnly(t *testing.T) {
 	}
 }
 
-func TestSA6_PassNoCommands(t *testing.T) {
+func TestSA6_SkipNoCommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
 	}
 	check := newCheckSA6()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusPass {
-		t.Errorf("expected pass (no commands), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected skip (no commands), got %s: %s", result.Status, result.Detail)
+	}
+}
+
+// SA-1: the bypass list must not alias (or mutate) the shared flag list.
+func TestSA1_BypassNamesDoNotAliasSharedList(t *testing.T) {
+	for _, n := range confirmBypassFlagNames {
+		if n == "y" {
+			t.Fatal("confirmBypassFlagNames was mutated to contain \"y\"")
+		}
+	}
+	if len(sa1BypassNames) != len(confirmBypassFlagNames)+1 || sa1BypassNames[len(sa1BypassNames)-1] != "y" {
+		t.Errorf("sa1BypassNames = %v, want confirmBypassFlagNames + y", sa1BypassNames)
+	}
+	if len(confirmBypassFlagNames) > 0 && &sa1BypassNames[0] == &confirmBypassFlagNames[0] {
+		t.Error("sa1BypassNames shares a backing array with confirmBypassFlagNames")
+	}
+}
+
+// SA-5 regressions
+
+func sa5Root(subs ...*discovery.Command) *discovery.Command {
+	for _, s := range subs {
+		s.FullPath = []string{"mycli", s.Name}
+	}
+	return &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, Subcommands: subs}
+}
+
+func TestSA5_NewCommandCountsAsCreate(t *testing.T) {
+	// The parser doesn't flag "new" as mutating; the index does.
+	root := sa5Root(&discovery.Command{Name: "new"})
+	result := newCheckSA5().Run(context.Background(), makeInput(root))
+	if result.Status != StatusFail {
+		t.Errorf("expected fail for `new` without idempotency, got %s: %s", result.Status, result.Detail)
+	}
+}
+
+func TestSA5_AlreadyExistsErrorIsNotIdempotency(t *testing.T) {
+	root := sa5Root(&discovery.Command{Name: "create", IsMutating: true,
+		RawHelp: "Create a bucket.\n\nFails with an error if the bucket already exists."})
+	result := newCheckSA5().Run(context.Background(), makeInput(root))
+	if result.Status != StatusFail {
+		t.Errorf("expected fail: 'fails if already exists' is not idempotency, got %s: %s", result.Status, result.Detail)
+	}
+}
+
+func TestSA5_ReplaceFlagIsNotIdempotency(t *testing.T) {
+	root := sa5Root(&discovery.Command{Name: "create", IsMutating: true,
+		Flags: []*discovery.Flag{{Name: "replace", ValueType: "string", Description: "replace text"}}})
+	result := newCheckSA5().Run(context.Background(), makeInput(root))
+	if result.Status != StatusFail {
+		t.Errorf("expected fail for --replace, got %s: %s", result.Status, result.Detail)
+	}
+}
+
+func TestSA5_IdempotencyPhrasesPass(t *testing.T) {
+	for _, help := range []string{
+		"Create a bucket. This operation is idempotent.",
+		"Create a bucket. Does nothing if the bucket already exists.",
+		"Create a bucket, skipping it when it already exists.",
+		"Create a bucket only if it does not exist.",
+	} {
+		root := sa5Root(&discovery.Command{Name: "create", IsMutating: true, RawHelp: help})
+		result := newCheckSA5().Run(context.Background(), makeInput(root))
+		if result.Status != StatusPass {
+			t.Errorf("help %q: expected pass, got %s: %s", help, result.Status, result.Detail)
+		}
+	}
+}
+
+func TestSA5_IdempotentSubstringDoesNotMatch(t *testing.T) {
+	root := sa5Root(&discovery.Command{Name: "create", IsMutating: true,
+		RawHelp: "Create a non-idempotentialish thing."})
+	result := newCheckSA5().Run(context.Background(), makeInput(root))
+	if result.Status != StatusFail {
+		t.Errorf("expected fail (no whole-word match), got %s: %s", result.Status, result.Detail)
 	}
 }

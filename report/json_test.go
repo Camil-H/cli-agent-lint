@@ -38,11 +38,11 @@ func buildJSONReport() *Report {
 			Recommendation: "Validate all inputs",
 		},
 		{
-			CheckID:        "SD-3",
-			CheckName:      "Schema available",
-			Category:       checks.CatSelfDescribing,
-			Severity:       checks.Info,
-			Status:         checks.StatusSkip,
+			CheckID:   "SD-3",
+			CheckName: "Schema available",
+			Category:  checks.CatSelfDescribing,
+			Severity:  checks.Info,
+			Status:    checks.StatusSkip,
 		},
 	}
 

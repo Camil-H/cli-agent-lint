@@ -154,6 +154,12 @@ func (f *TextFormatter) writeScore(w io.Writer, r *Report, p palette) {
 		gradeColor = p.red
 	}
 
+	if r.Grade == GradeNone {
+		fmt.Fprintf(w, "Score: n/a %s%sGrade: %s — %s%s\n",
+			p.dim, p.bold, r.Grade, GradeLabel(r.Grade), p.reset)
+		return
+	}
+
 	fmt.Fprintf(w, "Score: %.0f%% %s%sGrade: %s — %s%s\n",
 		r.Percent,
 		gradeColor, p.bold, r.Grade, GradeLabel(r.Grade), p.reset)

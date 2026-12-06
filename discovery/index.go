@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -13,21 +14,21 @@ type FlagHit struct {
 // CommandIndex provides pre-computed lookups over a command tree,
 // eliminating redundant full-tree walks across checks.
 type CommandIndex struct {
-	all         []*Command
-	mutating    []*Command
-	destructive []*Command
-	listLike    []*Command
-	readOnly    []*Command
+	all           []*Command
+	mutating      []*Command
+	destructive   []*Command
+	listLike      []*Command
+	readOnly      []*Command
 	fileAccepting []*Command
 	stringInput   []*Command
 	flags         map[string][]FlagHit
 	cmds          map[string][]*Command
-	lowerHelp      map[*Command]string // lazily populated by LowerHelp()
-	lowerHelpMu    sync.RWMutex
-	helpHits       map[string]*Command // keyword -> first command containing it (inverted index)
-	helpHitsMu     sync.RWMutex
-	helpMisses     map[string]bool // keywords confirmed absent from all help text
-	cmdFlags       map[*Command]map[string]bool
+	lowerHelp     map[*Command]string // lazily populated by LowerHelp()
+	lowerHelpMu   sync.RWMutex
+	helpHits      map[string]*Command // keyword -> first command containing it (inverted index)
+	helpHitsMu    sync.RWMutex
+	helpMisses    map[string]bool // keywords confirmed absent from all help text
+	cmdFlags      map[*Command]map[string]bool
 }
 
 func NewIndex(root *Command) *CommandIndex {
@@ -43,7 +44,7 @@ func NewIndex(root *Command) *CommandIndex {
 	root.Walk(func(cmd *Command) {
 		idx.all = append(idx.all, cmd)
 
-		if cmd.IsMutating {
+		if cmd.IsMutating || cmd.IsDestructive || (isSubcommand(cmd) && IsMutatingName(cmd.Name)) {
 			idx.mutating = append(idx.mutating, cmd)
 		}
 		if cmd.IsDestructive {
@@ -57,14 +58,19 @@ func NewIndex(root *Command) *CommandIndex {
 		}
 
 		// Pre-compute file-accepting and string-input classifications.
-		if looksLikeFileCommand(cmd) || fileArgFlag(cmd) != "" {
-			idx.fileAccepting = append(idx.fileAccepting, cmd)
-		}
-		if cmdFlag, _ := stringInputFlag(cmd); cmdFlag != "" {
-			idx.stringInput = append(idx.stringInput, cmd)
-		} else if len(cmd.Subcommands) == 0 && len(cmd.FullPath) > 1 {
-			// Leaf command that might take positional arguments.
-			idx.stringInput = append(idx.stringInput, cmd)
+		// The root of a multi-command CLI is excluded: its flags are global
+		// options (config, profile, output...) rather than command input.
+		// Walk order is deterministic, so both slices are too.
+		if isInputCandidate(cmd) {
+			if looksLikeFileCommand(cmd) || fileArgFlag(cmd) != nil {
+				idx.fileAccepting = append(idx.fileAccepting, cmd)
+			}
+			if stringInputFlag(cmd) != nil {
+				idx.stringInput = append(idx.stringInput, cmd)
+			} else if len(cmd.Subcommands) == 0 && isSubcommand(cmd) {
+				// Leaf command that might take positional arguments.
+				idx.stringInput = append(idx.stringInput, cmd)
+			}
 		}
 
 		cmdNameLower := strings.ToLower(cmd.Name)
@@ -92,64 +98,144 @@ func NewIndex(root *Command) *CommandIndex {
 	return idx
 }
 
-// looksLikeFileCommand returns true if the command name suggests file input.
-func looksLikeFileCommand(cmd *Command) bool {
-	lower := strings.ToLower(cmd.Name)
-	for _, kw := range []string{"file", "open", "read", "load", "import"} {
-		if strings.Contains(lower, kw) {
+// isSubcommand reports whether cmd is below the root. The root's name is the
+// tool's own name, which says nothing about what it does.
+func isSubcommand(cmd *Command) bool {
+	return len(cmd.FullPath) > 1
+}
+
+// isInputCandidate excludes the root of a multi-command CLI from the
+// file/string input classifications (its flags are global options).
+func isInputCandidate(cmd *Command) bool {
+	return isSubcommand(cmd) || len(cmd.Subcommands) == 0
+}
+
+// mutatingNameRe classifies state-changing command names. It is a superset
+// of the parser's classifier: it adds create verbs such as "new" (needed by
+// SA-5) and other obvious state-changing verbs, so active probes skip them.
+var mutatingNameRe = regexp.MustCompile(`^(?:create|new|make|init|add|insert|put|post|register|upload|import|` +
+	`update|set|unset|modify|edit|patch|write|apply|push|deploy|publish|merge|rename|move|mv|copy|cp|` +
+	`install|uninstall|upgrade|migrate|restore|enable|disable|start|stop|restart|terminate|kill|send|` +
+	`delete|del|remove|rm|rmdir|destroy|drop|purge|prune|reset|revoke|clean|clear|wipe|erase|truncate)$`)
+
+// IsMutatingName reports whether a command name is a state-changing verb.
+func IsMutatingName(name string) bool {
+	return mutatingNameRe.MatchString(strings.ToLower(name))
+}
+
+// configFlagRe matches flags that select configuration, credentials or
+// environment rather than command input. Probing them only tests config
+// loading, and pointing them at crafted values can be harmful.
+var configFlagRe = regexp.MustCompile(`^(?:config|configfile|config-file|config-dir|config-path|configuration|` +
+	`profile|kubeconfig|context|kube-context|namespace|env|env-file|environment|` +
+	`credentials|credentials-file|credential-file|token|token-file|auth|auth-file|api-key|key-file|` +
+	`cert|cert-file|cacert|ca-cert|ca-file|tls-cert|tls-key|identity|identity-file|ssh-key|` +
+	`home|data-dir|cache-dir|state-dir|log-file|log-dir|registry-config)$`)
+
+// IsConfigStyleFlag reports whether a flag name selects config, profiles or
+// credentials (e.g. --config, --profile, --kubeconfig).
+func IsConfigStyleFlag(name string) bool {
+	return configFlagRe.MatchString(strings.ToLower(name))
+}
+
+// hasNameToken reports whether name, split on - and _, has a token in kws.
+func hasNameToken(name string, kws map[string]bool) bool {
+	toks := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	for _, tok := range toks {
+		if kws[tok] {
 			return true
 		}
 	}
 	return false
 }
 
-// fileArgFlag returns the flag name for a file-accepting flag, or "".
-func fileArgFlag(cmd *Command) string {
+var fileCommandTokens = map[string]bool{"file": true, "files": true, "open": true, "read": true, "load": true, "import": true}
+var fileFlagTokens = map[string]bool{"file": true, "files": true, "path": true, "dir": true, "directory": true}
+
+// looksLikeFileCommand returns true if a subcommand's name suggests file
+// input. Names match on whole tokens ("file-upload" yes, "openssl" no).
+func looksLikeFileCommand(cmd *Command) bool {
+	return isSubcommand(cmd) && hasNameToken(cmd.Name, fileCommandTokens)
+}
+
+// takesValue reports whether f is a value-taking (non-boolean) flag.
+func takesValue(f *Flag) bool {
+	vt := strings.ToLower(strings.TrimSpace(f.ValueType))
+	return vt != "" && vt != "bool" && vt != "boolean"
+}
+
+// fileArgFlag returns a value-taking flag whose name has a file/path/dir
+// token (e.g. --file, --input-path, --output-dir), or nil. Descriptions are
+// ignored, own flags are preferred over inherited ones, and config-style
+// flags are never returned.
+func fileArgFlag(cmd *Command) *Flag {
 	for _, flags := range [][]*Flag{cmd.Flags, cmd.InheritedFlags} {
 		for _, f := range flags {
-			nameLower := strings.ToLower(f.Name)
-			descLower := strings.ToLower(f.Description)
-			for _, kw := range []string{"file", "path", "dir"} {
-				if strings.Contains(nameLower, kw) || strings.Contains(descLower, kw) {
-					return f.Name
-				}
+			if f.Name == "" || !takesValue(f) || IsConfigStyleFlag(f.Name) {
+				continue
+			}
+			if hasNameToken(f.Name, fileFlagTokens) {
+				return f
 			}
 		}
+	}
+	return nil
+}
+
+var stringValueTypes = map[string]bool{"string": true, "str": true, "text": true, "name": true, "value": true}
+
+// stringInputFlag returns a string-typed, non-config flag, or nil. Own flags
+// are preferred over inherited ones, and free-form flags over enums.
+func stringInputFlag(cmd *Command) *Flag {
+	var enumFallback *Flag
+	for _, flags := range [][]*Flag{cmd.Flags, cmd.InheritedFlags} {
+		for _, f := range flags {
+			if f.Name == "" || !stringValueTypes[strings.ToLower(f.ValueType)] || IsConfigStyleFlag(f.Name) {
+				continue
+			}
+			if len(f.EnumValues) > 0 {
+				if enumFallback == nil {
+					enumFallback = f
+				}
+				continue
+			}
+			return f
+		}
+	}
+	return enumFallback
+}
+
+func (idx *CommandIndex) All() []*Command           { return idx.all }
+func (idx *CommandIndex) Mutating() []*Command      { return idx.mutating }
+func (idx *CommandIndex) Destructive() []*Command   { return idx.destructive }
+func (idx *CommandIndex) ListLike() []*Command      { return idx.listLike }
+func (idx *CommandIndex) ReadOnly() []*Command      { return idx.readOnly }
+func (idx *CommandIndex) FileAccepting() []*Command { return idx.fileAccepting }
+func (idx *CommandIndex) StringInput() []*Command   { return idx.stringInput }
+
+// FileArgFlag returns the flag name for a file-accepting flag on cmd, or "".
+func (idx *CommandIndex) FileArgFlag(cmd *Command) string {
+	if f := fileArgFlag(cmd); f != nil {
+		return f.Name
 	}
 	return ""
 }
 
-// stringInputFlag returns the flag name for a string-typed flag, or "".
-func stringInputFlag(cmd *Command) (string, string) {
-	for _, flags := range [][]*Flag{cmd.Flags, cmd.InheritedFlags} {
-		for _, f := range flags {
-			vt := strings.ToLower(f.ValueType)
-			if vt == "string" || vt == "str" || vt == "text" || vt == "name" || vt == "value" {
-				return f.Name, f.Name
-			}
-		}
-	}
-	return "", ""
-}
-
-func (idx *CommandIndex) All() []*Command           { return idx.all }
-func (idx *CommandIndex) Mutating() []*Command       { return idx.mutating }
-func (idx *CommandIndex) Destructive() []*Command    { return idx.destructive }
-func (idx *CommandIndex) ListLike() []*Command        { return idx.listLike }
-func (idx *CommandIndex) ReadOnly() []*Command        { return idx.readOnly }
-func (idx *CommandIndex) FileAccepting() []*Command   { return idx.fileAccepting }
-func (idx *CommandIndex) StringInput() []*Command     { return idx.stringInput }
-
-// FileArgFlag returns the flag name for a file-accepting flag on cmd, or "".
-func (idx *CommandIndex) FileArgFlag(cmd *Command) string {
-	return fileArgFlag(cmd)
-}
+// FileFlag returns the file-accepting flag on cmd, or nil.
+func (idx *CommandIndex) FileFlag(cmd *Command) *Flag { return fileArgFlag(cmd) }
 
 // StringInputFlag returns the flag name for a string-typed flag on cmd, or "".
 func (idx *CommandIndex) StringInputFlag(cmd *Command) string {
-	name, _ := stringInputFlag(cmd)
-	return name
+	if f := stringInputFlag(cmd); f != nil {
+		return f.Name
+	}
+	return ""
 }
+
+// StringFlag returns the string-input flag on cmd, or nil.
+func (idx *CommandIndex) StringFlag(cmd *Command) *Flag { return stringInputFlag(cmd) }
 
 // CmdHasFlag returns true if cmd has a flag matching any of the given names (O(1) per name).
 func (idx *CommandIndex) CmdHasFlag(cmd *Command, names ...string) bool {

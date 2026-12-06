@@ -120,7 +120,6 @@ func (e *CLIError) Error() string {
 
 func (e *CLIError) Unwrap() error { return e.Err }
 
-
 type CodedError struct {
 	Err     error
 	Code    string
@@ -135,7 +134,6 @@ func (e *CodedError) Error() string {
 }
 
 func (e *CodedError) Unwrap() error { return e.Err }
-
 
 type CheckFailedError struct{}
 

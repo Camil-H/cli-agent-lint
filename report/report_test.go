@@ -86,9 +86,9 @@ func TestNewReport_Mixed(t *testing.T) {
 
 func TestNewReport_SkippedExcludedFromPossible(t *testing.T) {
 	results := []*checks.Result{
-		makeResult("D1", checks.CatTokenEfficiency, checks.Fail, checks.StatusPass),  // 3/3
-		makeResult("D2", checks.CatTokenEfficiency, checks.Fail, checks.StatusSkip),  // 0/0 (excluded)
-		makeResult("D3", checks.CatFlowSafety, checks.Warn, checks.StatusPass),   // 2/2
+		makeResult("D1", checks.CatTokenEfficiency, checks.Fail, checks.StatusPass), // 3/3
+		makeResult("D2", checks.CatTokenEfficiency, checks.Fail, checks.StatusSkip), // 0/0 (excluded)
+		makeResult("D3", checks.CatFlowSafety, checks.Warn, checks.StatusPass),      // 2/2
 	}
 
 	r := NewReport(results, "/bin/test", "", time.Second)
@@ -220,8 +220,8 @@ func TestNewReport_NoResults(t *testing.T) {
 	if r.Percent != 0 {
 		t.Errorf("expected 0%% for no results, got %.2f%%", r.Percent)
 	}
-	if r.Grade != GradeF {
-		t.Errorf("expected grade F for no results, got %s", r.Grade)
+	if r.Grade != GradeNone {
+		t.Errorf("expected grade N/A for no results, got %s", r.Grade)
 	}
 	if r.TotalPossible != 0 {
 		t.Errorf("expected TotalPossible=0, got %d", r.TotalPossible)
@@ -299,5 +299,56 @@ func TestAttentionCount(t *testing.T) {
 	}
 	if warnCount != 1 {
 		t.Errorf("expected warnCount=1, got %d", warnCount)
+	}
+}
+
+func TestNewReport_AllSkippedIsUngraded(t *testing.T) {
+	results := []*checks.Result{
+		makeResult("S1", checks.CatFlowSafety, checks.Fail, checks.StatusSkip),
+		makeResult("S2", checks.CatFlowSafety, checks.Warn, checks.StatusError),
+	}
+	r := NewReport(results, "/bin/test", "", time.Second)
+	if r.Grade != GradeNone {
+		t.Errorf("expected grade N/A when nothing is gradable, got %s", r.Grade)
+	}
+}
+
+func TestSummary_InfoFailuresHaveOwnBucket(t *testing.T) {
+	results := []*checks.Result{
+		makeResult("F1", checks.CatFlowSafety, checks.Fail, checks.StatusFail),
+		makeResult("W1", checks.CatFlowSafety, checks.Warn, checks.StatusFail),
+		makeResult("I1", checks.CatFlowSafety, checks.Info, checks.StatusFail),
+	}
+	r := NewReport(results, "/bin/test", "", time.Second)
+
+	s := r.GetSummary()
+	if s.Fail != 1 || s.Warn != 1 || s.Info != 1 {
+		t.Errorf("summary: got fail=%d warn=%d info=%d, want 1/1/1", s.Fail, s.Warn, s.Info)
+	}
+	total, fails, warns := r.AttentionCount()
+	if total != 2 || fails != 1 || warns != 1 {
+		t.Errorf("attention: got total=%d fail=%d warn=%d, want 2/1/1", total, fails, warns)
+	}
+}
+
+func TestWithMinSeverity_FiltersDisplayNotScore(t *testing.T) {
+	results := []*checks.Result{
+		makeResult("F1", checks.CatFlowSafety, checks.Fail, checks.StatusPass),
+		makeResult("I1", checks.CatFlowSafety, checks.Info, checks.StatusFail),
+	}
+	r := NewReport(results, "/bin/test", "", time.Second)
+	shown := r.WithMinSeverity(checks.Fail)
+
+	if len(shown.Results) != 1 || shown.Results[0].CheckID != "F1" {
+		t.Fatalf("expected only F1 shown, got %d results", len(shown.Results))
+	}
+	if len(shown.Categories) != 1 || len(shown.Categories[0].Results) != 1 {
+		t.Fatalf("expected category results filtered too")
+	}
+	if shown.Percent != r.Percent || shown.Grade != r.Grade || shown.TotalPossible != r.TotalPossible {
+		t.Errorf("score changed by display filter: %.1f/%s vs %.1f/%s", shown.Percent, shown.Grade, r.Percent, r.Grade)
+	}
+	if len(r.Results) != 2 || len(r.Categories[0].Results) != 2 {
+		t.Errorf("original report was mutated")
 	}
 }

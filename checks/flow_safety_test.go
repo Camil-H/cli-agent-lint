@@ -2,9 +2,11 @@ package checks
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Camil-H/cli-agent-lint/discovery"
+	"github.com/Camil-H/cli-agent-lint/probe"
 )
 
 // FS-1: Stderr vs stdout discipline (active check)
@@ -292,8 +294,8 @@ func TestFS4_SkipNoAuthContent(t *testing.T) {
 	check := newCheckFS4()
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass (no auth content, not applicable), got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected StatusSkip (no auth content, not applicable), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -713,5 +715,272 @@ func TestFS6_Active_BadCLI(t *testing.T) {
 	result := newCheckFS6().Run(context.Background(), input)
 	if result.Status != StatusFail {
 		t.Errorf("expected fail (exit 0 on error), got %s: %s", result.Status, result.Detail)
+	}
+}
+
+func TestFS1_TimeoutFails(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckFS1().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail || !strings.Contains(res.Detail, "timed out") {
+		t.Errorf("expected fail with timed out detail, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestFS1_SilentExitDetail(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, false)}
+	res := newCheckFS1().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusPass || strings.Contains(res.Detail, "signals error") {
+		t.Errorf("exit 0 must not claim exit code signals error, got %s: %s", res.Status, res.Detail)
+	}
+
+	r = &fsStubRunner{respond: stubResult("", "", 2, false)}
+	res = newCheckFS1().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusPass || !strings.Contains(res.Detail, "exit code 2 signals error") {
+		t.Errorf("expected exit-code detail, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestFS2_UsesColorTermAndDetectsOSC(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\", "", 0, false)}
+	res := newCheckFS2().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail {
+		t.Errorf("expected fail for OSC hyperlink, got %s: %s", res.Status, res.Detail)
+	}
+	if len(r.calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(r.calls))
+	}
+	found := false
+	for _, e := range r.calls[0].Env {
+		if e == "TERM=xterm-256color" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected TERM=xterm-256color env override, got %v", r.calls[0].Env)
+	}
+}
+
+func TestFS2_TimeoutSkips(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckFS2().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip on timeout, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func fs3Root() *discovery.Command {
+	return &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "delete", FullPath: []string{"mycli", "delete"}, IsMutating: true, IsDestructive: true, IsReadOnly: true},
+			{Name: "list", FullPath: []string{"mycli", "list"}, IsReadOnly: true, IsListLike: true},
+		},
+	}
+}
+
+func TestFS3_SkipWhenNoReadOnlyCommand(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "create", FullPath: []string{"mycli", "create"}, IsMutating: true},
+		},
+	}
+	r := &fsStubRunner{respond: stubResult("", "", 0, false)}
+	res := newCheckFS3().Run(context.Background(), stubInput(root, r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip, got %s: %s", res.Status, res.Detail)
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("expected no probe runs, got %v", r.calls)
+	}
+}
+
+func TestFS3_NeverRunsMutatingCommand(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("item1\n", "", 0, false)}
+	res := newCheckFS3().Run(context.Background(), stubInput(fs3Root(), r))
+	if res.Status != StatusPass {
+		t.Errorf("expected pass, got %s: %s", res.Status, res.Detail)
+	}
+	for _, c := range r.calls {
+		if len(c.Args) > 0 && c.Args[0] == "delete" {
+			t.Errorf("FS-3 ran a mutating command: %v", c.Args)
+		}
+	}
+}
+
+func TestFS3_PromptDetection(t *testing.T) {
+	tests := []struct {
+		name   string
+		stdout string
+		stderr string
+		exit   int
+		prompt bool
+	}{
+		{"password for user", "", "Password for user alice: ", 1, true},
+		{"username", "Username: ", "", 1, true},
+		{"inquirer select", "? Select a project ›", "", 0, true},
+		{"trailing colon no newline", "Project name: ", "", 0, true},
+		{"enter keyword", "Enter item name\n", "", 0, true},
+		{"y/n confirm", "Proceed? [y/N]\n", "", 0, true},
+		{"ordinary error with flag hint", "", "Error: please enter a project with --project\n", 1, false},
+		{"datacenter express", "datacenter: us-east\nexpress mode: off\n", "", 0, false},
+		{"plain list", "NAME  STATUS\nfoo   ok\n", "", 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fsStubRunner{respond: stubResult(tt.stdout, tt.stderr, tt.exit, false)}
+			res := newCheckFS3().Run(context.Background(), stubInput(fs3Root(), r))
+			want := StatusPass
+			if tt.prompt {
+				want = StatusFail
+			}
+			if res.Status != want {
+				t.Errorf("expected %s, got %s: %s", want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestFS4_WordBoundedAuthTerms(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		RawHelp:  "Usage: mycli\n\nShow the author of each file. Use --tokenize to split words.",
+	}
+	res := newCheckFS4().Run(context.Background(), makeInput(root))
+	if res.Status != StatusSkip {
+		t.Errorf("author/tokenize must not count as auth content; got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestHasAuthEnvVarMention_Extended(t *testing.T) {
+	for _, text := range []string{
+		"Reads AWS_SECRET_ACCESS_KEY from the environment",
+		"Set AWS_ACCESS_KEY_ID",
+		"GITHUB_TOKEN_FILE points to a token file",
+		"Use STRIPE_KEY",
+	} {
+		if !hasAuthEnvVarMention(text) {
+			t.Errorf("expected match for %q", text)
+		}
+	}
+	for _, text := range []string{"MONKEY business", "TOKENIZE input", "use --api-key"} {
+		if hasAuthEnvVarMention(text) {
+			t.Errorf("unexpected match for %q", text)
+		}
+	}
+}
+
+func TestFS5_PassWithNewNonInteractiveFlags(t *testing.T) {
+	for _, name := range []string{"password-stdin", "password", "key-file", "cred-file", "client-secret", "access-token-file", "token-file"} {
+		t.Run(name, func(t *testing.T) {
+			root := &discovery.Command{
+				Name:     "mycli",
+				FullPath: []string{"mycli"},
+				Subcommands: []*discovery.Command{
+					{Name: "login", FullPath: []string{"mycli", "login"}, Flags: []*discovery.Flag{{Name: name}}},
+				},
+			}
+			if res := newCheckFS5().Run(context.Background(), makeInput(root)); res.Status != StatusPass {
+				t.Errorf("FS-5: expected pass for --%s, got %s: %s", name, res.Status, res.Detail)
+			}
+			if res := newCheckFS4().Run(context.Background(), makeInput(root)); res.Status != StatusPass {
+				t.Errorf("FS-4: expected pass for --%s, got %s: %s", name, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestFindLoginCommand_Deterministic(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "signin", FullPath: []string{"mycli", "signin"}},
+			{Name: "sign-in", FullPath: []string{"mycli", "sign-in"}},
+			{Name: "login", FullPath: []string{"mycli", "login"}},
+		},
+	}
+	idx := makeIndex(root)
+	for i := 0; i < 50; i++ {
+		if cmd := findLoginCommand(idx); cmd == nil || cmd.Name != "login" {
+			t.Fatalf("expected login every time, got %v", cmd)
+		}
+	}
+}
+
+func TestFS6_Timeouts(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckFS6().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail || !strings.Contains(res.Detail, "timed out") {
+		t.Errorf("expected fail on --help timeout, got %s: %s", res.Status, res.Detail)
+	}
+
+	r = &fsStubRunner{respond: func(o probe.Opts) *probe.Result {
+		if len(o.Args) > 0 && o.Args[len(o.Args)-1] == "--help" {
+			return &probe.Result{}
+		}
+		return &probe.Result{TimedOut: true}
+	}}
+	res = newCheckFS6().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail || !strings.Contains(res.Detail, "timed out") {
+		t.Errorf("expected fail on bad-subcommand timeout, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestStreamEndsInPrompt_TrailingAngleBracket(t *testing.T) {
+	cases := []struct {
+		out  string
+		want bool
+	}{
+		{"sqlite> ", true},
+		{"> ", true},
+		{"Usage: x get <id>", false},
+		{"Usage: x get <id>\n", false},
+		{"Enter value: ", true},
+	}
+	for _, tc := range cases {
+		if got := streamEndsInPrompt([]byte(tc.out)); got != tc.want {
+			t.Errorf("streamEndsInPrompt(%q) = %v, want %v", tc.out, got, tc.want)
+		}
+	}
+}
+
+func TestSD2_TimeoutFails(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckSD2().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusFail || !strings.Contains(res.Detail, "timed out") {
+		t.Errorf("expected fail with timed out detail, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD7_TimeoutSkips(t *testing.T) {
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckSD7().Run(context.Background(), stubInput(simpleRoot(), r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip on timeout, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestDetectPrompt_InlinePromptFollowedByOutput(t *testing.T) {
+	cases := []struct {
+		stdout string
+		exit   int
+		want   bool
+	}{
+		{"Select a project: Items in : none\n", 0, true},
+		{"? Choose a region: us-east-1\n", 0, true},
+		{"Please specify a name: \n", 1, true},
+		{"Type: file\nName: report.txt\n", 0, false},
+		{"Selecting defaults\nItems: 3\n", 0, false},
+		{"ID   NAME\n1    select-all\n", 0, false},
+	}
+	for _, tc := range cases {
+		res := &probe.Result{Stdout: []byte(tc.stdout), ExitCode: tc.exit}
+		if got := detectPrompt(res); got != tc.want {
+			t.Errorf("detectPrompt(%q) = %v, want %v", tc.stdout, got, tc.want)
+		}
 	}
 }

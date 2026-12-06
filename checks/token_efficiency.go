@@ -28,22 +28,87 @@ func newCheckTE1() *checkTE1 {
 	}
 }
 
-func findJSONOutputFlag(idx *discovery.CommandIndex) (*discovery.Flag, *discovery.Command) {
-	for _, hit := range idx.FindFlagAll(jsonOutputFlagNames...) {
-		f := hit.Flag
-		for _, v := range f.EnumValues {
-			if strings.EqualFold(v, "json") {
-				return f, hit.Cmd
-			}
-		}
-		if strings.Contains(strings.ToLower(f.Description), "json") {
-			return f, hit.Cmd
-		}
-		if f.Name == "json" {
-			return f, hit.Cmd
+var (
+	// jsonWordRe matches "json" as a format name, not as a file extension
+	// ("out.json") or part of a path.
+	jsonWordRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_./\\-])json(?:l|-lines)?(?:$|[^a-z0-9_/\\-])`)
+	// formatContextRe matches words that indicate a description is listing
+	// output formats rather than describing a destination file.
+	formatContextRe = regexp.MustCompile(`(?i)\b(?:formats?|text|yaml|yml|table|csv|plain|wide|tsv|human)\b`)
+	// pathValueTypeRe matches value placeholders that name a file or directory.
+	pathValueTypeRe = regexp.MustCompile(`(?i)^(?:file|filename|path|dir|directory|dest|destination)$`)
+)
+
+// flagDisplay renders a flag as it would be typed: --name, or -s for
+// short-only flags.
+func flagDisplay(f *discovery.Flag) string {
+	if f.Name != "" {
+		return "--" + f.Name
+	}
+	if f.ShortName != "" {
+		return "-" + f.ShortName
+	}
+	return "(unnamed flag)"
+}
+
+// isFormatFlag reports whether f is a flag whose value selects an output
+// format (--output, --format, --output-format, or a short-only -o).
+func isFormatFlag(f *discovery.Flag) bool {
+	name := strings.ToLower(f.Name)
+	if name == "" || name == "o" {
+		return strings.EqualFold(f.ShortName, "o") || name == "o"
+	}
+	for _, n := range formatFlagLongNames {
+		if name == n {
+			return true
 		}
 	}
-	return nil, nil
+	return false
+}
+
+// flagSupportsJSON reports whether f is an output flag that offers JSON.
+func flagSupportsJSON(f *discovery.Flag) bool {
+	name := strings.ToLower(f.Name)
+	if name == "json" || name == "json-output" {
+		return true
+	}
+	if !isFormatFlag(f) {
+		return false
+	}
+	for _, v := range f.EnumValues {
+		if strings.EqualFold(v, "json") {
+			return true
+		}
+	}
+	if pathValueTypeRe.MatchString(f.ValueType) {
+		return false
+	}
+	desc := f.Description
+	if !jsonWordRe.MatchString(desc) {
+		return false
+	}
+	// "json" must appear as one of several format choices, or the flag must
+	// be explicitly about formats.
+	return strings.Contains(name, "format") || formatContextRe.MatchString(desc)
+}
+
+// findJSONOutputFlagHits returns every (command, flag) pair offering JSON output.
+func findJSONOutputFlagHits(idx *discovery.CommandIndex) []discovery.FlagHit {
+	var hits []discovery.FlagHit
+	for _, hit := range idx.FindFlagAll(jsonOutputFlagNames...) {
+		if flagSupportsJSON(hit.Flag) {
+			hits = append(hits, hit)
+		}
+	}
+	return hits
+}
+
+func findJSONOutputFlag(idx *discovery.CommandIndex) (*discovery.Flag, *discovery.Command) {
+	hits := findJSONOutputFlagHits(idx)
+	if len(hits) == 0 {
+		return nil, nil
+	}
+	return hits[0].Flag, hits[0].Cmd
 }
 
 func (c *checkTE1) Run(ctx context.Context, input *Input) *Result {
@@ -54,11 +119,11 @@ func (c *checkTE1) Run(ctx context.Context, input *Input) *Result {
 
 	flag, cmd := findJSONOutputFlag(idx)
 	if flag != nil {
-		detail := fmt.Sprintf("found flag --%s on command %q", flag.Name, strings.Join(cmd.FullPath, " "))
+		detail := fmt.Sprintf("found flag %s on command %q", flagDisplay(flag), strings.Join(cmd.FullPath, " "))
 		return PassResult(c, detail)
 	}
 
-	return FailResult(c, "no --output/--format/--json/-o flag with JSON support found in any command")
+	return FailResult(c, "no --output/--format/--output-format/--json/-o flag with JSON support found in any command")
 }
 
 // TE-2: Stdin/pipe input support
@@ -97,12 +162,14 @@ func (c *checkTE2) Run(ctx context.Context, input *Input) *Result {
 		return PassResult(c, "found stdin-related flag (e.g. --from-file, --input, --stdin)")
 	}
 
-	if _, ok := idx.HelpContainsAny(stdinHelpTerms...); ok {
-		return PassResult(c, "found stdin/pipe reference in help text")
+	for _, cmd := range idx.All() {
+		if stdinHelpRe.MatchString(cmd.RawHelp) {
+			return PassResult(c, fmt.Sprintf("found stdin/pipe reference in %q help text", strings.Join(cmd.FullPath, " ")))
+		}
 	}
 
 	if !hasDataInputCommands(idx) {
-		return PassResult(c, "no data-input commands detected; stdin not applicable")
+		return SkipResult(c, "no data-input commands detected; stdin not applicable")
 	}
 
 	return FailResult(c, "no stdin/pipe input support detected")
@@ -127,7 +194,33 @@ func newCheckTE3() *checkTE3 {
 	}
 }
 
-var noColorHelpRe = regexp.MustCompile(`(?i)(--no-color|--color[= ]never|NO_COLOR)`)
+var (
+	noColorHelpRe = regexp.MustCompile(`(?i)(?:--no-colou?r\b|\[no-\]colou?r\b|--no-ansi\b|\bNO_COLOU?R\b|--colou?r[= ]never\b)`)
+	// colorControlDescRe matches a --color flag description that offers a way
+	// to turn colour off (as opposed to a domain flag like --color=red).
+	colorControlDescRe = regexp.MustCompile(`(?i)\b(?:never|auto|always|disabled?|disables|off)\b`)
+)
+
+var (
+	noColorFlagNames    = []string{"no-color", "no-colour", "no-ansi", "monochrome"}
+	colorToggleFlagName = []string{"color", "colour", "ansi"}
+)
+
+func findNoColorFlag(idx *discovery.CommandIndex) (*discovery.Flag, bool) {
+	if hits := idx.FindFlagAll(noColorFlagNames...); len(hits) > 0 {
+		return hits[0].Flag, true
+	}
+	for _, hit := range idx.FindFlagAll(colorToggleFlagName...) {
+		f := hit.Flag
+		if f.Name == "" {
+			continue
+		}
+		if f.Negatable || len(f.EnumValues) > 0 || colorControlDescRe.MatchString(f.Description) {
+			return f, true
+		}
+	}
+	return nil, false
+}
 
 func (c *checkTE3) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
@@ -135,12 +228,18 @@ func (c *checkTE3) Run(ctx context.Context, input *Input) *Result {
 		return SkipResult(c, "no command tree available")
 	}
 
-	if idx.HasFlag("no-color", "color") {
-		return PassResult(c, "found --no-color or --color flag")
+	if f, ok := findNoColorFlag(idx); ok {
+		name := flagDisplay(f)
+		if f.Negatable {
+			name = "--[no-]" + f.Name
+		}
+		return PassResult(c, fmt.Sprintf("found color-control flag %s", name))
 	}
 
-	if _, ok := idx.HelpContainsAny("no_color", "--no-color", "--color never", "--color=never"); ok {
-		return PassResult(c, "found color-control reference in help text")
+	for _, cmd := range idx.All() {
+		if m := noColorHelpRe.FindString(cmd.RawHelp); m != "" {
+			return PassResult(c, fmt.Sprintf("found color-control reference %q in %q help text", m, strings.Join(cmd.FullPath, " ")))
+		}
 	}
 
 	return FailResult(c, "no --no-color flag or NO_COLOR support detected")
@@ -165,20 +264,40 @@ func newCheckTE4() *checkTE4 {
 	}
 }
 
-var quietHelpRe = regexp.MustCompile(`(?i)(--quiet|--silent|-q\b)`)
+var (
+	quietHelpRe = regexp.MustCompile(`(?i)--(?:quiet|silent)\b`)
+	quietDescRe = regexp.MustCompile(`(?i)\b(?:quiet|quietly|silent|silently|silence|suppress(?:es)?)\b`)
+)
+
+// isQuietFlag reports whether f is a quiet/silent flag. A short -q only counts
+// when its long name or description says it means quiet (not e.g. --query).
+func isQuietFlag(f *discovery.Flag) bool {
+	name := strings.ToLower(f.Name)
+	if name == "quiet" || name == "silent" {
+		return true
+	}
+	if strings.EqualFold(f.ShortName, "q") {
+		return quietDescRe.MatchString(f.Description)
+	}
+	return false
+}
 
 func (c *checkTE4) Run(ctx context.Context, input *Input) *Result {
-	if input.Tree == nil || input.Tree.Root == nil {
+	idx := input.GetIndex()
+	if idx == nil {
 		return SkipResult(c, "no command tree available")
 	}
-	root := input.Tree.Root
 
-	if root.HasFlag("quiet", "silent", "q") {
-		return PassResult(c, "found --quiet/--silent/-q flag")
+	for _, hit := range idx.FindFlagAll("quiet", "silent", "q") {
+		if isQuietFlag(hit.Flag) {
+			return PassResult(c, fmt.Sprintf("found quiet flag %s on command %q", flagDisplay(hit.Flag), strings.Join(hit.Cmd.FullPath, " ")))
+		}
 	}
 
-	if quietHelpRe.MatchString(root.RawHelp) {
-		return PassResult(c, "found quiet/silent reference in help text")
+	for _, cmd := range idx.All() {
+		if quietHelpRe.MatchString(cmd.RawHelp) {
+			return PassResult(c, fmt.Sprintf("found quiet/silent reference in %q help text", strings.Join(cmd.FullPath, " ")))
+		}
 	}
 
 	return FailResult(c, "no --quiet or --silent flag detected")
@@ -211,7 +330,7 @@ func (c *checkTE5) Run(ctx context.Context, input *Input) *Result {
 
 	listCmds := idx.ListLike()
 	if len(listCmds) == 0 {
-		return PassResult(c, "no list-like commands found")
+		return SkipResult(c, "no list-like commands found; pagination not applicable")
 	}
 
 	var listCommands []string
@@ -269,7 +388,7 @@ func (c *checkTE6) Run(ctx context.Context, input *Input) *Result {
 	}
 
 	if len(idx.ListLike()) == 0 {
-		return PassResult(c, "no data-listing commands detected; field filtering not applicable")
+		return SkipResult(c, "no data-listing commands detected; field filtering not applicable")
 	}
 
 	return FailResult(c, "no field-mask or response-filtering flags found")
@@ -308,10 +427,10 @@ func (c *checkTE7) Run(ctx context.Context, input *Input) *Result {
 	detail := fmt.Sprintf("root --help output is %s", formatBytes(size))
 
 	if size >= helpSizeFailBytes {
-		return FailResult(c, detail)
+		return FailResult(c, fmt.Sprintf("%s (limit: %s)", detail, formatBytes(helpSizeFailBytes)))
 	}
 	if size >= helpSizeWarnBytes {
-		return FailResult(c, detail)
+		return PassResult(c, fmt.Sprintf("%s; large; consider trimming below %s", detail, formatBytes(helpSizeWarnBytes)))
 	}
 	return PassResult(c, detail)
 }
@@ -348,6 +467,9 @@ func newCheckTE8() *checkTE8 {
 
 var conciseFlagNames = []string{"brief", "concise", "short", "summary", "compact", "terse"}
 
+// conciseDescRe matches an output flag description that offers a concise mode.
+var conciseDescRe = regexp.MustCompile(`(?i)\b(?:brief|concise|short|compact|terse)\b`)
+
 func (c *checkTE8) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
 	if idx == nil {
@@ -364,15 +486,25 @@ func (c *checkTE8) Run(ctx context.Context, input *Input) *Result {
 			lower := strings.ToLower(v)
 			for _, name := range conciseFlagNames {
 				if lower == name {
-					return PassResult(c, fmt.Sprintf("found concise format value %q on --%s flag", v, hit.Flag.Name))
+					return PassResult(c, fmt.Sprintf("found concise format value %q on %s flag", v, flagDisplay(hit.Flag)))
 				}
 			}
 		}
 	}
 
+	// Check output-format flag descriptions, e.g. "Output format: json|brief".
+	for _, hit := range idx.FindFlagAll(jsonOutputFlagNames...) {
+		if !isFormatFlag(hit.Flag) {
+			continue
+		}
+		if m := conciseDescRe.FindString(hit.Flag.Description); m != "" {
+			return PassResult(c, fmt.Sprintf("found concise format %q in %s flag description", m, flagDisplay(hit.Flag)))
+		}
+	}
+
 	// No data-producing commands means concise mode isn't applicable
 	if len(idx.ListLike()) == 0 && len(idx.Mutating()) == 0 {
-		return PassResult(c, "no data-producing commands detected; concise mode not applicable")
+		return SkipResult(c, "no data-producing commands detected; concise mode not applicable")
 	}
 
 	return FailResult(c, "no --brief, --concise, or --short flag found")

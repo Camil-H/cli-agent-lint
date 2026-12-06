@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/Camil-H/cli-agent-lint/probe"
 )
@@ -22,6 +23,9 @@ type Flag struct {
 	ValueType   string   // e.g. "string", "bool", "int"
 	EnumValues  []string // e.g. ["json", "text"]
 	Required    bool
+	// Negatable is true when help shows the flag as --[no-]name, meaning both
+	// --name and --no-name are accepted. Name holds the positive form.
+	Negatable bool
 }
 
 type Command struct {
@@ -103,10 +107,7 @@ func Discover(ctx context.Context, p *probe.Prober, opts DiscoverOpts) (*Command
 		return nil, fmt.Errorf("running --help on target: %w", err)
 	}
 
-	helpText := result.StdoutStr()
-	if helpText == "" {
-		helpText = result.StderrStr()
-	}
+	helpText := helpTextOf(result)
 
 	rootName := filepath.Base(p.TargetPath())
 	root := ParseHelpOutput(helpText, rootName)
@@ -182,11 +183,20 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 				return
 			}
 
-			helpText := result.StdoutStr()
-			if helpText == "" {
-				helpText = result.StderrStr()
-			}
+			helpText := helpTextOf(result)
 			parsed := ParseHelpOutput(helpText, sub.Name)
+
+			// Some CLIs answer "<cmd> --help" with a one-line usage that points
+			// at "<prog> help <cmd>" (e.g. go). Follow that pointer once.
+			if len(parsed.Flags) == 0 && len(parsed.Subcommands) == 0 && pointsToHelpCommand(helpText, sub.FullPath[1:]) {
+				alt, altErr := p.Run(ctx, probe.Opts{Args: append([]string{"help"}, sub.FullPath[1:]...)})
+				if altErr == nil && !alt.TimedOut && alt.ExitCode == 0 {
+					if altText := helpTextOf(alt); strings.TrimSpace(altText) != "" {
+						helpText = altText
+						parsed = ParseHelpOutput(helpText, sub.Name)
+					}
+				}
+			}
 			results[i] = subResult{sub: sub, helpText: helpText, parsed: parsed}
 		}(i, sub)
 	}
@@ -217,6 +227,45 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 	}
 }
 
+// helpTextOf returns the help text from a probe result: stdout, or stderr when
+// stdout is empty, with terminal overstrike formatting removed.
+func helpTextOf(result *probe.Result) string {
+	text := result.StdoutStr()
+	if text == "" {
+		text = result.StderrStr()
+	}
+	return StripOverstrike(text)
+}
+
+// StripOverstrike removes backspace overstrike sequences that man-page style
+// help uses for bold ("N\bN") and underline ("_\bN"), like `col -b`.
+func StripOverstrike(s string) string {
+	if !strings.Contains(s, "\b") {
+		return s
+	}
+	var out []rune
+	for _, r := range s {
+		if r == '\b' {
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
+// pointsToHelpCommand reports whether help text redirects to a
+// "<prog> help <subpath>" command, as in "Run 'go help build' for details."
+func pointsToHelpCommand(helpText string, subPath []string) bool {
+	if len(subPath) == 0 {
+		return false
+	}
+	want := "help " + strings.ToLower(strings.Join(subPath, " "))
+	return strings.Contains(strings.ToLower(helpText), want)
+}
+
 // ParseHelpOutput parses CLI help text and extracts commands and flags.
 // Handles Cobra, Click/Typer, argparse, and Clap formats.
 func ParseHelpOutput(helpText string, name string) *Command {
@@ -229,9 +278,10 @@ func ParseHelpOutput(helpText string, name string) *Command {
 	var sectionLines []string
 
 	flushSection := func() {
+		// Flag sections are checked first: a heading such as "The build flags
+		// are shared by the build, clean, ... commands:" (go help build) names
+		// both, and its lines are flags.
 		switch {
-		case isCommandSection(currentSection):
-			cmd.Subcommands = append(cmd.Subcommands, parseCommandLines(sectionLines)...)
 		case isFlagSection(currentSection):
 			inherited := strings.Contains(strings.ToLower(currentSection), "global") ||
 				strings.Contains(strings.ToLower(currentSection), "inherited") ||
@@ -242,19 +292,42 @@ func ParseHelpOutput(helpText string, name string) *Command {
 			} else {
 				cmd.Flags = append(cmd.Flags, flags...)
 			}
+		case isCommandSection(currentSection):
+			cmd.Subcommands = append(cmd.Subcommands, parseCommandLines(sectionLines)...)
 		case isSubcommandBraceSection(currentSection):
 			cmd.Subcommands = append(cmd.Subcommands, parseBraceSubcommands(currentSection)...)
 		}
 		sectionLines = nil
 	}
 
+	prevLine := "" // previous line, raw; "" after a blank line
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 
-		if isSectionHeader(trimmed) {
+		if isSectionHeaderLine(line) {
+			header := trimmed
+			// A heading can wrap: "The build flags are shared by the build,
+			// clean, ... run,\nand test commands:" (go help build). Join an
+			// unindented prose line directly above it so the heading is
+			// classified by its full text, and drop that line from the
+			// previous section.
+			// Only a heading that starts lowercase is treated as the end of a
+			// wrapped sentence; "Manage feature flags\nCommands:" stays as is.
+			if prevLine != "" && prevLine[0] != ' ' && prevLine[0] != '\t' &&
+				unicode.IsLower([]rune(trimmed)[0]) && !isSectionHeaderLine(prevLine) {
+				header = strings.TrimSpace(prevLine) + " " + trimmed
+				if n := len(sectionLines); n > 0 && sectionLines[n-1] == prevLine {
+					sectionLines = sectionLines[:n-1]
+				}
+			}
 			flushSection()
-			currentSection = trimmed
+			currentSection = header
+			prevLine = line
 			continue
+		}
+		prevLine = line
+		if trimmed == "" {
+			prevLine = ""
 		}
 
 		if currentSection != "" {
@@ -277,6 +350,28 @@ func ParseHelpOutput(helpText string, name string) *Command {
 
 var sectionHeaderRe = regexp.MustCompile(`^[A-Z][A-Za-z /\-]+:?\s*$`)
 
+// isSectionHeaderLine reports whether a raw (untrimmed) help line starts a
+// section. Unindented lines use the general rules. Indented lines only count
+// when they end with ":" and name a known section; otherwise a wrapped
+// description such as "      API token" would be taken for a heading and the
+// flags after it lost.
+func isSectionHeaderLine(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if raw[0] != ' ' && raw[0] != '\t' {
+		return isSectionHeader(trimmed)
+	}
+	// Indented headings must also look like headings: start with a capital
+	// and be short. Man-page prose such as "commands to add the commits:"
+	// must not start a command section.
+	if !strings.HasSuffix(trimmed, ":") || !unicode.IsUpper([]rune(trimmed)[0]) || len(strings.Fields(trimmed)) > 4 {
+		return false
+	}
+	return isCommandSection(trimmed) || isFlagSection(trimmed) || isSubcommandBraceSection(trimmed)
+}
+
 func isSectionHeader(line string) bool {
 	if line == "" {
 		return false
@@ -290,7 +385,7 @@ func isSectionHeader(line string) bool {
 
 func isCommandSection(header string) bool {
 	h := strings.ToLower(strings.TrimRight(header, ": "))
-	for _, kw := range []string{"available commands", "commands", "subcommands", "positional arguments"} {
+	for _, kw := range []string{"available commands", "commands", "subcommands", "positional arguments", "available services"} {
 		if strings.Contains(h, kw) {
 			return true
 		}
@@ -314,11 +409,56 @@ func isSubcommandBraceSection(header string) bool {
 
 // --- Command parsing ---
 
-var commandLineRe = regexp.MustCompile(`^\s{2,}(\S+)\s+(.*)$`)
+// commandLineRe matches "  name   description", indented by 2+ spaces or a
+// tab (go uses a single tab).
+var commandLineRe = regexp.MustCompile(`^(?:\t|\s{2,})(\S+)\s+(.*)$`)
+
+// bulletCommandRe matches man-page style bullet entries such as
+// "       o accessanalyzer" (aws), optionally followed by a description.
+var bulletCommandRe = regexp.MustCompile(`^\s+(?:o|\*|•|-)\s+([A-Za-z0-9][\w.:-]*)(?:\s+(.*))?$`)
+
+// indentWidth returns the visual indent of line, counting a tab as 8 columns.
+func indentWidth(line string) int {
+	w := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			w++
+		case '\t':
+			w += 8 - w%8
+		default:
+			return w
+		}
+	}
+	return w
+}
 
 func parseCommandLines(lines []string) []*Command {
+	// Entries sit at the section's smallest indent; deeper lines are wrapped
+	// descriptions (man-page definition lists put them on the next lines).
+	minIndent := -1
+	for _, line := range lines {
+		if !bulletCommandRe.MatchString(line) && !commandLineRe.MatchString(line) {
+			continue
+		}
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "{") || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "- ")) {
+			continue // argparse "{a,b}" group line or a flag, not an entry
+		}
+		if w := indentWidth(line); minIndent < 0 || w < minIndent {
+			minIndent = w
+		}
+	}
+
 	var cmds []*Command
 	for _, line := range lines {
+		if indentWidth(line) != minIndent {
+			continue
+		}
+		if b := bulletCommandRe.FindStringSubmatch(line); b != nil {
+			cmds = append(cmds, &Command{Name: b[1], Description: strings.TrimSpace(b[2])})
+			continue
+		}
 		m := commandLineRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
@@ -355,11 +495,21 @@ func parseBraceSubcommands(header string) []*Command {
 }
 
 // --- Flag parsing ---
-
-var (
-	// Matches: -f, --flag, -f/--flag, --flag=<value>, --flag VALUE, etc.
-	flagLineRe = regexp.MustCompile(`^\s+((-([a-zA-Z0-9]),?\s+)?--([a-zA-Z0-9][a-zA-Z0-9\-_]*))(?:[=\s]\s*[<\[]?([a-zA-Z0-9_\-|{}]+)[>\]]?)?\s+(.*)$`)
-)
+//
+// A flag line is split into a "spec" (flags and value placeholders) and a
+// description. The spec ends at the first run of two or more spaces or a tab,
+// which is how Cobra, Click, argparse and Clap all align descriptions. The
+// spec is then tokenised (commas, spaces and "/" separate tokens, except
+// inside {}, [] or <>), so all of these forms are understood:
+//
+//	-o, --output string            Cobra/pflag
+//	-o FORMAT, --output FORMAT     argparse, short form first
+//	-o {json,text}, --output {json,text}
+//	--yes, -y                      long form first
+//	--[no-]color                   negatable
+//	--debug / --no-debug           Click boolean pair
+//	--format [json|text]           Click choice
+//	--output=<FORMAT>, -c <FILE>   Clap, docopt
 
 func parseFlagLines(lines []string) []*Flag {
 	var flags []*Flag
@@ -373,88 +523,230 @@ func parseFlagLines(lines []string) []*Flag {
 }
 
 func parseFlagLine(line string) *Flag {
-	m := flagLineRe.FindStringSubmatch(line)
-	if m != nil {
-		f := &Flag{
-			ShortName:   m[3],
-			Name:        m[4],
-			Description: strings.TrimSpace(m[6]),
-		}
-		if m[5] != "" {
-			f.ValueType = m[5]
-			f.EnumValues = parseEnumValues(m[5])
-		}
-		return f
-	}
-
-	// Fallback: more flexible matching for --flag with optional description.
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "-") {
 		return nil
 	}
 
-	parts := splitFlagLine(trimmed)
-	if parts == nil {
-		return nil
-	}
-	return parts
-}
+	spec, desc, hasGap := splitSpecAndDescription(trimmed)
+	tokens := tokenizeFlagSpec(spec)
 
-func splitFlagLine(line string) *Flag {
 	f := &Flag{}
-	rest := line
-
-	// Parse short flag.
-	if strings.HasPrefix(rest, "-") && !strings.HasPrefix(rest, "--") {
-		if len(rest) >= 2 && rest[1] != '-' {
-			f.ShortName = string(rest[1])
-			rest = rest[2:]
-			rest = strings.TrimLeft(rest, ", ")
+	consumed := 0 // number of tokens that belong to the flag spec
+	prevWasFlag := false
+	for i, tok := range tokens {
+		if isFlagToken(tok) {
+			applyFlagToken(f, tok)
+			consumed = i + 1
+			prevWasFlag = true
+			continue
 		}
-	}
-
-	// Parse long flag.
-	if strings.HasPrefix(rest, "--") {
-		rest = rest[2:]
-		endIdx := strings.IndexAny(rest, " =\t")
-		if endIdx < 0 {
-			f.Name = rest
-			return f
-		}
-		f.Name = rest[:endIdx]
-		rest = rest[endIdx:]
-		rest = strings.TrimLeft(rest, "= ")
-
-		// Check for value hint.
-		if strings.HasPrefix(rest, "<") || strings.HasPrefix(rest, "[") {
-			closeIdx := strings.IndexAny(rest, ">]")
-			if closeIdx > 0 {
-				f.ValueType = rest[1:closeIdx]
-				rest = rest[closeIdx+1:]
+		// Not a flag: either a value placeholder or the start of the
+		// description (when the help uses a single space before it). A bare
+		// word only counts as a value directly after a flag.
+		loose := hasGap && prevWasFlag
+		prevWasFlag = false
+		if consumed == i && looksLikePlaceholder(tok, loose) {
+			if f.ValueType == "" {
+				f.ValueType = tok
 			}
-		} else if len(rest) > 0 {
-			spaceIdx := strings.IndexAny(rest, " \t")
-			if spaceIdx > 0 {
-				candidate := rest[:spaceIdx]
-				if looksLikeValueType(candidate) {
-					f.ValueType = candidate
-					rest = rest[spaceIdx:]
-				}
-			}
+			consumed = i + 1
+			continue
 		}
+		break
 	}
 
 	if f.Name == "" && f.ShortName == "" {
 		return nil
 	}
 
-	f.Description = strings.TrimSpace(rest)
-	f.EnumValues = parseEnumFromDesc(f.Description)
-	if len(f.EnumValues) == 0 && f.ValueType != "" {
-		f.EnumValues = parseEnumValues(f.ValueType)
+	if consumed < len(tokens) {
+		// Leftover spec text is really the start of the description.
+		lead := strings.Join(tokens[consumed:], " ")
+		if desc == "" {
+			desc = lead
+		} else {
+			desc = lead + " " + desc
+		}
+	}
+	f.Description = strings.TrimSpace(desc)
+
+	if f.ValueType != "" {
+		f.EnumValues = parsePlaceholderEnum(f.ValueType)
+		f.ValueType = stripPlaceholderBrackets(f.ValueType)
+	}
+	if len(f.EnumValues) == 0 {
+		f.EnumValues = parseEnumFromDesc(f.Description)
+	}
+	return f
+}
+
+// splitSpecAndDescription splits at the first tab or run of 2+ spaces that is
+// outside brackets. hasGap reports whether such a separator was found.
+func splitSpecAndDescription(s string) (spec, desc string, hasGap bool) {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '{', '[', '<':
+			depth++
+		case '}', ']', '>':
+			if depth > 0 {
+				depth--
+			}
+		case '\t', ' ':
+			if depth > 0 {
+				continue
+			}
+			if c == '\t' || (i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '\t')) {
+				return s[:i], strings.TrimSpace(s[i:]), true
+			}
+		}
+	}
+	return s, "", false
+}
+
+// tokenizeFlagSpec splits a flag spec on whitespace, commas and "/" outside
+// of {}, [] and <>. "=" stays attached to its flag (--out=FILE) and is split
+// later. A "/" splits only when it separates flags (-f/--flag, --a / --no-a).
+func tokenizeFlagSpec(spec string) []string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	depth := 0
+	for i := 0; i < len(spec); i++ {
+		c := spec[i]
+		switch {
+		case c == '{' || c == '[' || c == '<':
+			depth++
+		case (c == '}' || c == ']' || c == '>') && depth > 0:
+			depth--
+		case depth == 0 && (c == ' ' || c == '\t' || c == ','):
+			flush()
+			continue
+		case depth == 0 && c == '/' && (i+1 >= len(spec) || spec[i+1] == '-' || spec[i+1] == ' '):
+			flush()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	flush()
+	return tokens
+}
+
+func isFlagToken(tok string) bool {
+	return len(tok) >= 2 && tok[0] == '-' && tok != "--" && isFlagNameStart(strings.TrimLeft(tok, "-"))
+}
+
+func isFlagNameStart(s string) bool {
+	if strings.HasPrefix(s, "[no-]") {
+		return true
+	}
+	if s == "" {
+		return false
+	}
+	c := s[0]
+	return c == '?' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// applyFlagToken records a single "-x", "--name", "--name=VALUE",
+// "--name[=VALUE]" or "--[no-]name" token on f. The first long name and the
+// first short name win; a later "--no-<name>" marks f as negatable.
+func applyFlagToken(f *Flag, tok string) {
+	long := strings.HasPrefix(tok, "--")
+	body := strings.TrimLeft(tok, "-")
+
+	negatable := false
+	if strings.HasPrefix(body, "[no-]") {
+		negatable = true
+		body = body[len("[no-]"):]
 	}
 
-	return f
+	name, value := body, ""
+	if idx := strings.IndexAny(body, "=[<{"); idx >= 0 {
+		name, value = body[:idx], body[idx:]
+		value = strings.TrimPrefix(value, "=")
+		if strings.HasPrefix(value, "[=") && strings.HasSuffix(value, "]") {
+			value = value[2 : len(value)-1] // --name[=VALUE]
+		}
+	}
+	if name == "" {
+		return
+	}
+
+	switch {
+	case long || len(name) > 1:
+		// Single-dash multi-letter flags (Go's flag package: "-name string")
+		// are long names in all but syntax.
+		if f.Name == "" {
+			f.Name = name
+		} else if name == "no-"+f.Name {
+			negatable = true
+		}
+	default:
+		if f.ShortName == "" {
+			f.ShortName = name
+		}
+	}
+	if negatable {
+		f.Negatable = true
+	}
+	if value != "" && f.ValueType == "" {
+		f.ValueType = value
+	}
+}
+
+var (
+	upperPlaceholderRe = regexp.MustCompile(`^[A-Z][A-Z0-9_\-]*(\.\.\.)?$`)
+	simpleWordRe       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_\-]*$`)
+	enumValueRe        = regexp.MustCompile(`^[A-Za-z0-9_.+\-]+$`)
+)
+
+// looksLikePlaceholder reports whether tok is a value placeholder rather than
+// the first word of a description. When the help text separates the spec from
+// the description with a wide gap, any single word in the spec is a value
+// (e.g. Cobra's "--since time"); otherwise only unambiguous forms count.
+func looksLikePlaceholder(tok string, inSpec bool) bool {
+	switch tok[0] {
+	case '<', '[', '{':
+		return true
+	}
+	if strings.Contains(tok, "|") || upperPlaceholderRe.MatchString(tok) || looksLikeValueType(tok) {
+		return true
+	}
+	return inSpec && simpleWordRe.MatchString(tok)
+}
+
+func stripPlaceholderBrackets(s string) string {
+	if len(s) >= 2 && (s[0] == '<' && s[len(s)-1] == '>' || s[0] == '[' && s[len(s)-1] == ']') {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// parsePlaceholderEnum extracts choices from a value placeholder:
+// "{json,text}", "[json|text]", "<json|text>" or "json|text|short".
+func parsePlaceholderEnum(placeholder string) []string {
+	if vals := parseEnumValues(placeholder); vals != nil {
+		return vals
+	}
+	inner := stripPlaceholderBrackets(placeholder)
+	if !strings.Contains(inner, "|") {
+		return nil
+	}
+	var vals []string
+	for _, p := range strings.Split(inner, "|") {
+		v := strings.TrimSpace(p)
+		if !enumValueRe.MatchString(v) {
+			return nil
+		}
+		vals = append(vals, v)
+	}
+	return vals
 }
 
 func looksLikeValueType(s string) bool {
@@ -468,7 +760,7 @@ func looksLikeValueType(s string) bool {
 }
 
 var enumRe = regexp.MustCompile(`\{([^}]+)\}`)
-var usageFlagRe = regexp.MustCompile(`--([a-zA-Z0-9][a-zA-Z0-9\-_]*)`)
+var usageFlagRe = regexp.MustCompile(`--(\[no-\])?([a-zA-Z0-9][a-zA-Z0-9\-_]*)`)
 
 func parseEnumValues(s string) []string {
 	m := enumRe.FindStringSubmatch(s)
@@ -499,7 +791,7 @@ func parseUsageFlags(lines []string) []*Flag {
 		}
 		matches := usageFlagRe.FindAllStringSubmatch(line, -1)
 		for _, m := range matches {
-			flags = append(flags, &Flag{Name: m[1]})
+			flags = append(flags, &Flag{Name: m[2], Negatable: m[1] != ""})
 		}
 		break
 	}

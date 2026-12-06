@@ -2,6 +2,9 @@ package cmd
 
 import (
 	"context"
+	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -33,7 +36,7 @@ func newCheckCmd(opts *GlobalOptions) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&f.severity, "severity", "info", "Minimum severity to report: info, warn, fail")
+	cmd.Flags().StringVar(&f.severity, "severity", "info", "Minimum severity to show in the report (does not change the score): info, warn, fail")
 	cmd.Flags().StringVar(&f.category, "category", "", "Run checks from a specific category only")
 	cmd.Flags().StringSliceVar(&f.skip, "skip", nil, "Skip specific checks (repeatable)")
 	cmd.Flags().DurationVar(&f.timeout, "timeout", 5*time.Second, "Timeout for each probe command")
@@ -51,28 +54,12 @@ func runCheck(opts *GlobalOptions, args []string, f *checkFlags) error {
 		subcommands = args[1:]
 	}
 
-	filter := &checks.Filter{}
-
-	if f.severity != "" {
-		sev, err := checks.ParseSeverity(f.severity)
-		if err != nil {
-			return err
-		}
-		filter.MinSeverity = &sev
-	}
-
-	if f.category != "" {
-		filter.Category = checks.Category(f.category)
-	}
-
-	if len(f.skip) > 0 {
-		filter.SkipIDs = make(map[string]bool)
-		for _, id := range f.skip {
-			filter.SkipIDs[id] = true
-		}
-	}
-
 	registry := checks.DefaultRegistry()
+	filter, minSeverity, err := buildFilter(registry, f)
+	if err != nil {
+		return err
+	}
+
 	r := runner.New(runner.Config{
 		TargetPath:   targetPath,
 		Subcommands:  subcommands,
@@ -97,9 +84,16 @@ func runCheck(opts *GlobalOptions, args []string, f *checkFlags) error {
 		return err
 	}
 
+	// Severity only filters what is shown; scoring and the exit code use
+	// every check that ran.
+	shown := rpt
+	if minSeverity != nil {
+		shown = rpt.WithMinSeverity(*minSeverity)
+	}
+
 	if out.IsJSON() {
 		jf := &report.JSONFormatter{}
-		if err := jf.Format(out.DataWriter(), rpt); err != nil {
+		if err := jf.Format(out.DataWriter(), shown); err != nil {
 			return err
 		}
 	} else {
@@ -107,7 +101,7 @@ func runCheck(opts *GlobalOptions, args []string, f *checkFlags) error {
 			NoColor: out.NoColor(),
 			Quiet:   out.IsQuiet(),
 		}
-		if err := tf.Format(out.DataWriter(), rpt); err != nil {
+		if err := tf.Format(out.DataWriter(), shown); err != nil {
 			return err
 		}
 	}
@@ -118,4 +112,52 @@ func runCheck(opts *GlobalOptions, args []string, f *checkFlags) error {
 	}
 
 	return nil
+}
+
+// buildFilter validates --category and --skip against the registry and returns
+// the run filter plus the minimum severity to display (nil means show all).
+func buildFilter(registry *checks.Registry, f *checkFlags) (*checks.Filter, *checks.Severity, error) {
+	filter := &checks.Filter{}
+
+	var minSeverity *checks.Severity
+	if f.severity != "" {
+		sev, err := checks.ParseSeverity(f.severity)
+		if err != nil {
+			return nil, nil, err
+		}
+		minSeverity = &sev
+	}
+
+	if f.category != "" {
+		want := strings.ToLower(strings.TrimSpace(f.category))
+		var valid []string
+		for _, c := range checks.AllCategories() {
+			valid = append(valid, string(c))
+			if string(c) == want {
+				filter.Category = c
+			}
+		}
+		if filter.Category == "" {
+			return nil, nil, fmt.Errorf("unknown category %q (valid: %s)", f.category, strings.Join(valid, ", "))
+		}
+	}
+
+	if len(f.skip) > 0 {
+		filter.SkipIDs = make(map[string]bool)
+		var unknown []string
+		for _, id := range f.skip {
+			id = strings.ToUpper(strings.TrimSpace(id))
+			if registry.Get(id) == nil {
+				unknown = append(unknown, id)
+				continue
+			}
+			filter.SkipIDs[id] = true
+		}
+		if len(unknown) > 0 {
+			sort.Strings(unknown)
+			return nil, nil, fmt.Errorf("unknown check ID(s) for --skip: %s (see `cli-agent-lint checks`)", strings.Join(unknown, ", "))
+		}
+	}
+
+	return filter, minSeverity, nil
 }

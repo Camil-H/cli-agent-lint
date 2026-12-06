@@ -38,12 +38,12 @@ func buildTextReport() *Report {
 			Recommendation: "Validate all inputs",
 		},
 		{
-			CheckID:        "SD-3",
-			CheckName:      "Schema available",
-			Category:       checks.CatSelfDescribing,
-			Severity:       checks.Info,
-			Status:         checks.StatusSkip,
-			Detail:         "Skipped",
+			CheckID:   "SD-3",
+			CheckName: "Schema available",
+			Category:  checks.CatSelfDescribing,
+			Severity:  checks.Info,
+			Status:    checks.StatusSkip,
+			Detail:    "Skipped",
 		},
 	}
 

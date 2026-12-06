@@ -3,9 +3,14 @@ package checks
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Camil-H/cli-agent-lint/discovery"
+	"github.com/Camil-H/cli-agent-lint/probe"
 )
 
 func TestSD1_SkipNilProber(t *testing.T) {
@@ -261,7 +266,7 @@ func TestSD4_PassWithDescribeSubcommand(t *testing.T) {
 	}
 }
 
-func TestSD4_PassWithInspectSubcommand(t *testing.T) {
+func TestSD4_FailWithInspectSubcommand(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -274,12 +279,12 @@ func TestSD4_PassWithInspectSubcommand(t *testing.T) {
 	check := r.Get("SD-4")
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass for inspect subcommand, got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusFail {
+		t.Errorf("expected StatusFail for inspect subcommand (inspects resources, not schemas), got %s: %s", result.Status, result.Detail)
 	}
 }
 
-func TestSD4_PassWithApiSubcommand(t *testing.T) {
+func TestSD4_FailWithApiSubcommand(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
@@ -292,8 +297,8 @@ func TestSD4_PassWithApiSubcommand(t *testing.T) {
 	check := r.Get("SD-4")
 	result := check.Run(context.Background(), makeInput(root))
 
-	if result.Status != StatusPass {
-		t.Errorf("expected StatusPass for api subcommand, got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusFail {
+		t.Errorf("expected StatusFail for api subcommand (raw API access, not introspection), got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -319,7 +324,7 @@ func TestSD4_PassWithSchemaInHelp(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
-		RawHelp:  "Usage: mycli\n\nThis tool supports schema introspection via the API.",
+		RawHelp:  "Usage: mycli\n\nPrint the JSON Schema of any command with --schema.",
 	}
 
 	r := DefaultRegistry()
@@ -643,15 +648,15 @@ func TestSD8_FailTooManySubcommands(t *testing.T) {
 	}
 }
 
-func TestSD8_PassNoSubcommands(t *testing.T) {
+func TestSD8_SkipNoSubcommands(t *testing.T) {
 	root := &discovery.Command{
 		Name:     "mycli",
 		FullPath: []string{"mycli"},
 	}
 	check := newCheckSD8()
 	result := check.Run(context.Background(), makeInput(root))
-	if result.Status != StatusPass {
-		t.Errorf("expected pass for no subcommands, got %s: %s", result.Status, result.Detail)
+	if result.Status != StatusSkip {
+		t.Errorf("expected skip for no subcommands, got %s: %s", result.Status, result.Detail)
 	}
 }
 
@@ -742,4 +747,316 @@ func TestSD7_Active_BadCLI(t *testing.T) {
 	if result.Status != StatusFail {
 		t.Errorf("expected fail (no actionable guidance), got %s: %s", result.Status, result.Detail)
 	}
+}
+
+// Regression tests from the 2026-12 check audit.
+
+func jsonErrorRunner(stderr string) *fsStubRunner {
+	return &fsStubRunner{respond: stubResult("", stderr, 2, false)}
+}
+
+func TestSD1_DoesNotDependOnTE1Result(t *testing.T) {
+	root := rootWithFlags(&discovery.Flag{Name: "output", EnumValues: []string{"json", "text"}})
+	r := jsonErrorRunner(`{"error":"unknown flag"}`)
+	in := stubInput(root, r) // no ResultSet / TE-1 entry
+	res := newCheckSD1().Run(context.Background(), in)
+	if res.Status != StatusPass {
+		t.Fatalf("expected pass, got %s: %s", res.Status, res.Detail)
+	}
+	got := strings.Join(r.calls[0].Args, " ")
+	if got != "--output=json "+sd1InvalidFlag {
+		t.Errorf("unexpected probe args %q", got)
+	}
+}
+
+func TestSD1_ShortOnlyFlag(t *testing.T) {
+	root := rootWithFlags(&discovery.Flag{ShortName: "o", EnumValues: []string{"json", "text"}})
+	r := jsonErrorRunner(`{"message":"bad flag"}`)
+	res := newCheckSD1().Run(context.Background(), stubInput(root, r))
+	if res.Status != StatusPass {
+		t.Fatalf("expected pass, got %s: %s", res.Status, res.Detail)
+	}
+	got := strings.Join(r.calls[0].Args, " ")
+	if got != "-o json "+sd1InvalidFlag {
+		t.Errorf("expected -o json, got %q", got)
+	}
+}
+
+func TestSD1_SubcommandFlag(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "create", FullPath: []string{"mycli", "create"}, IsMutating: true,
+				Flags: []*discovery.Flag{{Name: "json"}}},
+			{Name: "list", FullPath: []string{"mycli", "list"}, IsReadOnly: true,
+				Flags: []*discovery.Flag{{Name: "json"}}},
+		},
+	}
+	r := jsonErrorRunner(`{"error":"x"}`)
+	res := newCheckSD1().Run(context.Background(), stubInput(root, r))
+	if res.Status != StatusPass {
+		t.Fatalf("expected pass, got %s: %s", res.Status, res.Detail)
+	}
+	got := strings.Join(r.calls[0].Args, " ")
+	if got != "list --json "+sd1InvalidFlag {
+		t.Errorf("expected probe via list subcommand, got %q", got)
+	}
+}
+
+func TestSD1_SkipWhenOnlyMutatingCommandHasFlag(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		Subcommands: []*discovery.Command{
+			{Name: "delete", FullPath: []string{"mycli", "delete"}, IsMutating: true, IsDestructive: true,
+				Flags: []*discovery.Flag{{Name: "json"}}},
+		},
+	}
+	r := jsonErrorRunner(`{"error":"x"}`)
+	res := newCheckSD1().Run(context.Background(), stubInput(root, r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip, got %s: %s", res.Status, res.Detail)
+	}
+	if len(r.calls) != 0 {
+		t.Errorf("mutating command was probed: %v", r.calls)
+	}
+}
+
+func TestSD1_JSONShapes(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		want   Status
+	}{
+		{"array of errors", `[{"error":"bad flag"}]`, StatusPass},
+		{"ndjson", "{\"level\":\"debug\"}\n{\"message\":\"bad flag\"}", StatusPass},
+		{"pretty object", "{\n  \"error\": {\"code\": 2}\n}", StatusPass},
+		{"plain text", "Error: unknown flag", StatusFail},
+		{"json without error field", `{"level":"info"}`, StatusFail},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := rootWithFlags(&discovery.Flag{Name: "json"})
+			res := newCheckSD1().Run(context.Background(), stubInput(root, jsonErrorRunner(tt.stderr)))
+			if res.Status != tt.want {
+				t.Errorf("expected %s, got %s: %s", tt.want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestSD1_TimeoutSkips(t *testing.T) {
+	root := rootWithFlags(&discovery.Flag{Name: "json"})
+	r := &fsStubRunner{respond: stubResult("", "", 0, true)}
+	res := newCheckSD1().Run(context.Background(), stubInput(root, r))
+	if res.Status != StatusSkip {
+		t.Errorf("expected skip on timeout, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD2_VersionFormats(t *testing.T) {
+	tests := []struct {
+		name   string
+		prog   string
+		output string
+		want   Status
+	}{
+		{"click", "prog", "prog, version 1.2.3\n", StatusPass},
+		{"jq X.Y", "jq", "jq-1.7\n", StatusPass},
+		{"jq X.Y.Z", "jq", "jq-1.7.1\n", StatusPass},
+		{"plain", "tool", "v2.0.0\n", StatusPass},
+		{"decorated", "tool", "tool version 2.0.0 (built 2025-01-01, commit abc)", StatusFail},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &discovery.Command{Name: tt.prog, FullPath: []string{tt.prog}}
+			r := &fsStubRunner{respond: stubResult(tt.output, "", 0, false)}
+			res := newCheckSD2().Run(context.Background(), stubInput(root, r))
+			if res.Status != tt.want {
+				t.Errorf("expected %s, got %s: %s", tt.want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestSD3_TyperCompletion(t *testing.T) {
+	flagRoot := rootWithFlags(&discovery.Flag{Name: "install-completion", Description: "Install completion for the current shell."})
+	if res := newCheckSD3().Run(context.Background(), makeInput(flagRoot)); res.Status != StatusPass {
+		t.Errorf("expected pass for --install-completion, got %s: %s", res.Status, res.Detail)
+	}
+	cmdRoot := &discovery.Command{
+		Name:        "mycli",
+		FullPath:    []string{"mycli"},
+		Subcommands: []*discovery.Command{{Name: "show-completion", FullPath: []string{"mycli", "show-completion"}}},
+	}
+	if res := newCheckSD3().Run(context.Background(), makeInput(cmdRoot)); res.Status != StatusPass {
+		t.Errorf("expected pass for show-completion subcommand, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD4_FailWithIncidentalSchemaMention(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		RawHelp:  "Usage: mycli\n\nApply database schema migrations.",
+		Subcommands: []*discovery.Command{
+			{Name: "checks", FullPath: []string{"mycli", "checks"}},
+		},
+	}
+	res := newCheckSD4().Run(context.Background(), makeInput(root))
+	if res.Status != StatusFail {
+		t.Errorf("expected fail, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+// sd5Touch creates a file at path, creating parent directories.
+func sd5Touch(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func sd5Input(targetPath string) *Input {
+	root := &discovery.Command{Name: "tool", FullPath: []string{"tool"}}
+	return &Input{
+		Tree:  &discovery.CommandTree{Root: root, TargetPath: targetPath},
+		Index: makeIndex(root),
+	}
+}
+
+func TestSD5_IgnoresHomeContextFiles(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sd5Touch(t, filepath.Join(home, "bin", "tool"))
+	sd5Touch(t, filepath.Join(home, ".claude", "settings.json"))
+	sd5Touch(t, filepath.Join(home, "CLAUDE.md"))
+	sd5Touch(t, filepath.Join(home, ".local", "bin", "tool2"))
+	sd5Touch(t, filepath.Join(home, ".local", "CLAUDE.md"))
+
+	for _, bin := range []string{filepath.Join(home, "bin", "tool"), filepath.Join(home, ".local", "bin", "tool2")} {
+		res := newCheckSD5().Run(context.Background(), sd5Input(bin))
+		if res.Status != StatusFail {
+			t.Errorf("%s: user's own context files must not count, got %s: %s", bin, res.Status, res.Detail)
+		}
+	}
+}
+
+func TestSD5_ResolvesSymlinks(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	project := filepath.Join(t.TempDir(), "project")
+	real := filepath.Join(project, "bin", "tool")
+	sd5Touch(t, real)
+	sd5Touch(t, filepath.Join(project, "AGENTS.md"))
+
+	link := filepath.Join(home, "bin", "tool")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+
+	res := newCheckSD5().Run(context.Background(), sd5Input(link))
+	if res.Status != StatusPass || !strings.Contains(res.Detail, "AGENTS.md") {
+		t.Errorf("expected pass via symlink target, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD6_LowercaseIndentedExamples(t *testing.T) {
+	root := &discovery.Command{
+		Name:     "mycli",
+		FullPath: []string{"mycli"},
+		RawHelp:  "usage: mycli [-h]\n\n  examples:\n    mycli run\n",
+	}
+	if res := newCheckSD6().Run(context.Background(), makeInput(root)); res.Status != StatusPass {
+		t.Errorf("expected pass, got %s: %s", res.Status, res.Detail)
+	}
+}
+
+func TestSD7_WordBoundedPatterns(t *testing.T) {
+	tests := []struct {
+		name   string
+		stderr string
+		want   Status
+	}{
+		{"invalid only", "Error: invalid command", StatusFail},
+		{"because", "failed because of an error", StatusFail},
+		{"rerun/retry", "rerun failed; retry later", StatusFail},
+		{"did you mean", "unknown command \"lst\". Did you mean \"list\"?", StatusPass},
+		{"run quoted", "unknown command. Run 'mycli --help' for usage.", StatusPass},
+		{"valid values", "invalid value; valid values are: a, b", StatusPass},
+		{"see", "unknown command. See mycli help.", StatusPass},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := &fsStubRunner{respond: stubResult("", tt.stderr, 1, false)}
+			res := newCheckSD7().Run(context.Background(), stubInput(simpleRoot(), r))
+			if res.Status != tt.want {
+				t.Errorf("expected %s, got %s: %s", tt.want, res.Status, res.Detail)
+			}
+		})
+	}
+}
+
+func TestSD8_ExcludesAutoGeneratedSubcommands(t *testing.T) {
+	subs := make([]*discovery.Command, 0, 17)
+	for i := 0; i < maxSubcommandsPerLevel; i++ {
+		name := fmt.Sprintf("cmd%d", i)
+		subs = append(subs, &discovery.Command{Name: name, FullPath: []string{"mycli", name}})
+	}
+	for _, name := range []string{"help", "completion"} {
+		subs = append(subs, &discovery.Command{Name: name, FullPath: []string{"mycli", name}})
+	}
+	root := &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}, Subcommands: subs}
+	res := newCheckSD8().Run(context.Background(), makeInput(root))
+	if res.Status != StatusPass {
+		t.Errorf("help/completion must not count; got %s: %s", res.Status, res.Detail)
+	}
+}
+
+var _ probe.Runner = (*fsStubRunner)(nil)
+
+// fsStubRunner is a probe.Runner test double: respond decides the result for
+// each invocation, and every call's Opts is recorded.
+type fsStubRunner struct {
+	mu      sync.Mutex
+	calls   []probe.Opts
+	respond func(opts probe.Opts) *probe.Result
+}
+
+func (s *fsStubRunner) Run(_ context.Context, opts probe.Opts) (*probe.Result, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, opts)
+	s.mu.Unlock()
+	return s.respond(opts), nil
+}
+
+func (s *fsStubRunner) RunHelp(ctx context.Context, args ...string) (*probe.Result, error) {
+	full := make([]string, 0, len(args)+1)
+	full = append(full, args...)
+	full = append(full, "--help")
+	return s.Run(ctx, probe.Opts{Args: full})
+}
+
+// stubResult returns a constant response for every call.
+func stubResult(stdout, stderr string, exit int, timedOut bool) func(probe.Opts) *probe.Result {
+	return func(probe.Opts) *probe.Result {
+		return &probe.Result{Stdout: []byte(stdout), Stderr: []byte(stderr), ExitCode: exit, TimedOut: timedOut}
+	}
+}
+
+func stubInput(root *discovery.Command, r *fsStubRunner) *Input {
+	in := makeInput(root)
+	in.Prober = r
+	return in
+}
+
+func simpleRoot() *discovery.Command {
+	return &discovery.Command{Name: "mycli", FullPath: []string{"mycli"}}
 }
