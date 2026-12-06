@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode"
 
 	"github.com/Camil-H/cli-agent-lint/probe"
@@ -36,10 +35,14 @@ type Command struct {
 	Flags          []*Flag
 	InheritedFlags []*Flag
 	Subcommands    []*Command
-	IsMutating     bool
-	IsDestructive  bool
-	IsListLike     bool
-	IsReadOnly     bool
+	// OmittedSubcommands counts subcommands listed in this command's help
+	// that were left out of Subcommands because discovery sampled a large
+	// fan-out or ran out of budget. They were never inspected.
+	OmittedSubcommands int
+	IsMutating         bool
+	IsDestructive      bool
+	IsListLike         bool
+	IsReadOnly         bool
 }
 
 // HasFlag returns true if the command has a flag matching any of the given
@@ -78,17 +81,28 @@ type CommandTree struct {
 	Root            *Command
 	TargetPath      string
 	DiscoveryErrors []error
+	// Omitted is the number of subcommands left uninspected because a
+	// fan-out was sampled or the help-call budget ran out (see
+	// Command.OmittedSubcommands). Zero means the tree is complete.
+	Omitted int
 }
 
 type DiscoverOpts struct {
 	MaxDepth    int      // default 5
-	MaxCommands int      // max total subcommands to discover; 0 defaults to 1000
+	MaxCommands int      // max help calls for subcommands; 0 defaults to defaultMaxCommands
 	Subcommands []string // only discover these top-level subcommands
 }
 
-// Discover builds a CommandTree by recursively running --help on the target.
-// defaultMaxCommands is the maximum number of subcommands to discover.
-const defaultMaxCommands = 1000
+// defaultMaxCommands is the default budget of subcommand help calls.
+const defaultMaxCommands = 300
+
+// maxHelpPerParent is how many children of one command get their help
+// fetched. Larger fan-outs (aws ec2 has ~860 operations) are sampled evenly
+// so the rest of the tree still gets inspected within the budget.
+const maxHelpPerParent = 40
+
+// Discover builds a CommandTree by running --help on the target and then,
+// level by level, on its subcommands.
 
 func Discover(ctx context.Context, p *probe.Prober, opts DiscoverOpts) (*CommandTree, error) {
 	if opts.MaxDepth <= 0 {
@@ -111,6 +125,10 @@ func Discover(ctx context.Context, p *probe.Prober, opts DiscoverOpts) (*Command
 
 	rootName := filepath.Base(p.TargetPath())
 	root := ParseHelpOutput(helpText, rootName)
+	if len(root.Subcommands) == 0 {
+		// Some CLIs (brew) list no commands in --help, only usage examples.
+		root.Subcommands = commandsFromUsageLines(helpText, rootName)
+	}
 	root.FullPath = []string{rootName}
 	root.RawHelp = helpText
 
@@ -128,47 +146,96 @@ func Discover(ctx context.Context, p *probe.Prober, opts DiscoverOpts) (*Command
 	}
 
 	tree.Root = root
-	var cmdCount atomic.Int32
-	discoverSubcommands(ctx, p, root, 1, opts.MaxDepth, opts.MaxCommands, &cmdCount, tree)
+	discoverLevels(ctx, p, root, opts.MaxDepth, opts.MaxCommands, tree)
 
 	return tree, nil
 }
 
-func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, depth, maxDepth, maxCommands int, cmdCount *atomic.Int32, tree *CommandTree) {
-	if depth >= maxDepth {
-		return
-	}
+// discoverJob is one subcommand whose help should be fetched.
+type discoverJob struct {
+	parent *Command
+	sub    *Command
+}
 
+// discoverLevels fetches subcommand help breadth-first, one tree level at a
+// time, so the budget limits depth rather than cutting off whole branches.
+// Within a level, help calls run concurrently (bounded); results are applied
+// sequentially. Subcommands that are not fetched (sampled out or over budget)
+// are removed from the tree and counted in OmittedSubcommands, so checks never
+// see commands whose flags were never read.
+func discoverLevels(ctx context.Context, p *probe.Prober, root *Command, maxDepth, budget int, tree *CommandTree) {
+	level := []*Command{root}
+	used := 0
+
+	for depth := 1; depth < maxDepth && len(level) > 0; depth++ {
+		// Gather this level's jobs per parent, sampling large fan-outs.
+		var perParent [][]discoverJob
+		for _, parent := range level {
+			var kids []*Command
+			for _, sub := range parent.Subcommands {
+				fp := make([]string, 0, len(parent.FullPath)+1)
+				sub.FullPath = append(append(fp, parent.FullPath...), sub.Name)
+				if sub.Name == "help" || sub.Name == "completion" || sub.Name == "completions" {
+					continue
+				}
+				kids = append(kids, sub)
+			}
+			fetch := sampleEvenly(kids, maxHelpPerParent)
+			jobs := make([]discoverJob, len(fetch))
+			for i, sub := range fetch {
+				jobs[i] = discoverJob{parent: parent, sub: sub}
+			}
+			perParent = append(perParent, jobs)
+		}
+
+		// Interleave parents so a budget cut spreads across all of them.
+		jobs := interleaveJobs(perParent)
+		if remaining := budget - used; len(jobs) > remaining {
+			if remaining < 0 {
+				remaining = 0
+			}
+			tree.DiscoveryErrors = append(tree.DiscoveryErrors,
+				fmt.Errorf("discovery budget reached: %d help calls", budget))
+			jobs = jobs[:remaining]
+		}
+		used += len(jobs)
+
+		// Drop children that won't be inspected; count them on the parent.
+		fetched := make(map[*Command]bool, len(jobs))
+		for _, j := range jobs {
+			fetched[j.sub] = true
+		}
+		for _, parent := range level {
+			kept := parent.Subcommands[:0:0]
+			for _, sub := range parent.Subcommands {
+				if fetched[sub] || sub.Name == "help" || sub.Name == "completion" || sub.Name == "completions" {
+					kept = append(kept, sub)
+					continue
+				}
+				parent.OmittedSubcommands++
+				tree.Omitted++
+			}
+			parent.Subcommands = kept
+		}
+
+		level = fetchHelp(ctx, p, jobs, tree)
+	}
+}
+
+// fetchHelp runs --help for each job concurrently, applies the parsed results
+// to the tree, and returns the commands that parsed successfully (the next
+// level to explore).
+func fetchHelp(ctx context.Context, p *probe.Prober, jobs []discoverJob, tree *CommandTree) []*Command {
 	type subResult struct {
-		sub      *Command
 		helpText string
 		parsed   *Command
 		err      error
 	}
-
-	// Skip help/completion subcommands.
-	toProcess := make([]*Command, 0, len(parent.Subcommands))
-	for _, sub := range parent.Subcommands {
-		fp := make([]string, 0, len(parent.FullPath)+1)
-		sub.FullPath = append(append(fp, parent.FullPath...), sub.Name)
-		if sub.Name == "help" || sub.Name == "completion" || sub.Name == "completions" {
-			continue
-		}
-		toProcess = append(toProcess, sub)
-	}
-
-	results := make([]subResult, len(toProcess))
+	results := make([]subResult, len(jobs))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, defaultDiscoveryConcurrency)
 
-	for i, sub := range toProcess {
-		// Check command count limit before launching each goroutine.
-		if int(cmdCount.Add(1)) > maxCommands {
-			tree.DiscoveryErrors = append(tree.DiscoveryErrors,
-				fmt.Errorf("discovery limit reached: exceeded %d commands", maxCommands))
-			break
-		}
-
+	for i, job := range jobs {
 		wg.Add(1)
 		go func(i int, sub *Command) {
 			defer wg.Done()
@@ -179,7 +246,7 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 			args = append(args, sub.FullPath[1:]...)
 			result, err := p.RunHelp(ctx, args...)
 			if err != nil {
-				results[i] = subResult{sub: sub, err: fmt.Errorf("help %s: %w", strings.Join(sub.FullPath, " "), err)}
+				results[i] = subResult{err: fmt.Errorf("help %s: %w", strings.Join(sub.FullPath, " "), err)}
 				return
 			}
 
@@ -197,32 +264,55 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 					}
 				}
 			}
-			results[i] = subResult{sub: sub, helpText: helpText, parsed: parsed}
-		}(i, sub)
+			results[i] = subResult{helpText: helpText, parsed: parsed}
+		}(i, job.sub)
 	}
 	wg.Wait()
 
-	// Apply results sequentially (safe mutation of tree).
-	for _, r := range results {
+	var next []*Command
+	for i, r := range results {
+		sub := jobs[i].sub
 		if r.err != nil {
 			tree.DiscoveryErrors = append(tree.DiscoveryErrors, r.err)
 			continue
 		}
-		if r.parsed == nil {
-			continue
-		}
-		r.sub.RawHelp = r.helpText
-		r.sub.Flags = mergeFlags(r.sub.Flags, r.parsed.Flags)
-		r.sub.InheritedFlags = r.parsed.InheritedFlags
-		r.sub.Subcommands = r.parsed.Subcommands
-		r.sub.Description = firstNonEmpty(r.sub.Description, r.parsed.Description)
-		classifyCommand(r.sub)
+		sub.RawHelp = r.helpText
+		sub.Flags = mergeFlags(sub.Flags, r.parsed.Flags)
+		sub.InheritedFlags = r.parsed.InheritedFlags
+		sub.Subcommands = r.parsed.Subcommands
+		sub.Description = firstNonEmpty(sub.Description, r.parsed.Description)
+		classifyCommand(sub)
+		next = append(next, sub)
 	}
+	return next
+}
 
-	// Recurse sequentially — depth adds complexity to parallelize safely.
-	for _, r := range results {
-		if r.err == nil && r.parsed != nil {
-			discoverSubcommands(ctx, p, r.sub, depth+1, maxDepth, maxCommands, cmdCount, tree)
+// sampleEvenly returns at most n items spread evenly across items, keeping
+// their order. With n >= len(items) it returns items unchanged.
+func sampleEvenly(items []*Command, n int) []*Command {
+	if len(items) <= n {
+		return items
+	}
+	out := make([]*Command, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, items[i*len(items)/n])
+	}
+	return out
+}
+
+// interleaveJobs merges per-parent job lists round-robin.
+func interleaveJobs(perParent [][]discoverJob) []discoverJob {
+	var out []discoverJob
+	for i := 0; ; i++ {
+		added := false
+		for _, jobs := range perParent {
+			if i < len(jobs) {
+				out = append(out, jobs[i])
+				added = true
+			}
+		}
+		if !added {
+			return out
 		}
 	}
 }
@@ -254,6 +344,32 @@ func StripOverstrike(s string) string {
 		out = append(out, r)
 	}
 	return string(out)
+}
+
+// minUsageCommands is how many distinct "<prog> <command>" usage lines are
+// needed before they are trusted as a command list.
+const minUsageCommands = 2
+
+// commandsFromUsageLines collects commands from example/usage lines of the
+// form "<prog> <command> ..." (e.g. brew's "brew install FORMULA|CASK...").
+// It is only used for the root when its help has no command section, and
+// returns nil unless at least minUsageCommands distinct commands are found.
+func commandsFromUsageLines(helpText, prog string) []*Command {
+	re := regexp.MustCompile(`^\s*(?:\$\s+)?` + regexp.QuoteMeta(prog) + `\s+([a-z][a-z0-9-]*)(?:\s|$)`)
+	seen := make(map[string]bool)
+	var cmds []*Command
+	for _, line := range strings.Split(helpText, "\n") {
+		m := re.FindStringSubmatch(line)
+		if m == nil || seen[m[1]] || m[1] == "help" {
+			continue
+		}
+		seen[m[1]] = true
+		cmds = append(cmds, &Command{Name: m[1]})
+	}
+	if len(cmds) < minUsageCommands {
+		return nil
+	}
+	return cmds
 }
 
 // pointsToHelpCommand reports whether help text redirects to a
@@ -511,12 +627,42 @@ func parseBraceSubcommands(header string) []*Command {
 //	--format [json|text]           Click choice
 //	--output=<FORMAT>, -c <FILE>   Clap, docopt
 
+// maxContinuationDesc caps how much wrapped description text is joined onto
+// a flag, so a long man-page section can't balloon one flag's description.
+const maxContinuationDesc = 600
+
 func parseFlagLines(lines []string) []*Flag {
 	var flags []*Flag
+	var last *Flag
+	lastIndent := 0
 	for _, line := range lines {
-		f := parseFlagLine(line)
-		if f != nil {
+		if f := parseFlagLine(line); f != nil {
 			flags = append(flags, f)
+			last = f
+			lastIndent = indentWidth(line)
+			continue
+		}
+		if indentWidth(line) < lastIndent {
+			last = nil // less indented than the flags: footer text, not a description
+		}
+		// A non-flag line after a flag continues its description: wrapped
+		// text, or man-page style where the description sits on the lines
+		// below the flag (aws, git <cmd> --help).
+		if last != nil && len(last.Description) < maxContinuationDesc {
+			text := strings.TrimSpace(line)
+			if text == "" {
+				continue
+			}
+			if last.Description == "" {
+				last.Description = text
+			} else {
+				last.Description += " " + text
+			}
+		}
+	}
+	for _, f := range flags {
+		if len(f.EnumValues) == 0 {
+			f.EnumValues = parseEnumFromDesc(f.Description)
 		}
 	}
 	return flags
@@ -658,7 +804,9 @@ func isFlagNameStart(s string) bool {
 // first short name win; a later "--no-<name>" marks f as negatable.
 func applyFlagToken(f *Flag, tok string) {
 	long := strings.HasPrefix(tok, "--")
-	body := strings.TrimLeft(tok, "-")
+	// "--quiet..." marks a repeatable flag (clap/uv); the dots aren't part
+	// of the name.
+	body := strings.TrimSuffix(strings.TrimLeft(tok, "-"), "...")
 
 	negatable := false
 	if strings.HasPrefix(body, "[no-]") {
@@ -715,13 +863,22 @@ func looksLikePlaceholder(tok string, inSpec bool) bool {
 	case '<', '[', '{':
 		return true
 	}
+	if parenTypeRe.MatchString(tok) {
+		return true // aws: "--debug (boolean)", "--output (string)"
+	}
 	if strings.Contains(tok, "|") || upperPlaceholderRe.MatchString(tok) || looksLikeValueType(tok) {
 		return true
 	}
 	return inSpec && simpleWordRe.MatchString(tok)
 }
 
+// parenTypeRe matches a parenthesised value type such as "(string)".
+var parenTypeRe = regexp.MustCompile(`^\([a-z][a-z -]*\)$`)
+
 func stripPlaceholderBrackets(s string) string {
+	if parenTypeRe.MatchString(s) {
+		return strings.TrimSuffix(strings.TrimPrefix(s, "("), ")")
+	}
 	if len(s) >= 2 && (s[0] == '<' && s[len(s)-1] == '>' || s[0] == '[' && s[len(s)-1] == ']') {
 		return s[1 : len(s)-1]
 	}
@@ -843,12 +1000,28 @@ var destructiveNames = regexp.MustCompile(`^(delete|destroy|rm|remove|drop|unins
 var listLikeNames = regexp.MustCompile(`^(list|ls|search|find|query)$`)
 var readOnlyNames = regexp.MustCompile(`^(list|ls|search|find|query|get|show|view|describe|inspect|status|info|cat|read|dump|export|print|check|verify|validate|diff|log|history|whoami)$`)
 
+// leadingVerb returns the first segment of a hyphenated or underscored name
+// ("delete-bucket" -> "delete"), or the name itself.
+func leadingVerb(name string) string {
+	if i := strings.IndexAny(name, "-_"); i > 0 {
+		return name[:i]
+	}
+	return name
+}
+
+// matchesNameOrVerb reports whether re matches the whole name or, for names
+// like aws/gcloud operations ("delete-bucket", "list-objects"), its leading
+// verb.
+func matchesNameOrVerb(re *regexp.Regexp, lower string) bool {
+	return re.MatchString(lower) || re.MatchString(leadingVerb(lower))
+}
+
 func classifyCommand(cmd *Command) {
 	lower := strings.ToLower(cmd.Name)
-	cmd.IsMutating = mutatingNames.MatchString(lower)
-	cmd.IsDestructive = destructiveNames.MatchString(lower)
-	cmd.IsListLike = listLikeNames.MatchString(lower)
-	cmd.IsReadOnly = readOnlyNames.MatchString(lower)
+	cmd.IsMutating = matchesNameOrVerb(mutatingNames, lower)
+	cmd.IsDestructive = matchesNameOrVerb(destructiveNames, lower)
+	cmd.IsListLike = matchesNameOrVerb(listLikeNames, lower)
+	cmd.IsReadOnly = matchesNameOrVerb(readOnlyNames, lower)
 }
 
 func mergeFlags(existing, parsed []*Flag) []*Flag {

@@ -199,3 +199,25 @@ func TestIndex_SingleCommandRootIsCandidate(t *testing.T) {
 			idxTestNames(idx.FileAccepting()), idxTestNames(idx.StringInput()))
 	}
 }
+
+func TestClassify_HyphenatedOperationNames(t *testing.T) {
+	cases := []struct {
+		name                          string
+		mutating, destructive, listly bool
+	}{
+		{"delete-bucket", true, true, false},
+		{"create_user", true, false, false},
+		{"list-objects", false, false, true},
+		{"describe-instances", false, false, false},
+	}
+	for _, tc := range cases {
+		c := &Command{Name: tc.name}
+		classifyCommand(c)
+		if c.IsMutating != tc.mutating || c.IsDestructive != tc.destructive || c.IsListLike != tc.listly {
+			t.Errorf("%s: mutating=%v destructive=%v listlike=%v", tc.name, c.IsMutating, c.IsDestructive, c.IsListLike)
+		}
+	}
+	if !IsMutatingName("put-object") {
+		t.Errorf("put-object should be mutating")
+	}
+}

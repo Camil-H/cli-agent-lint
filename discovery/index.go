@@ -120,7 +120,7 @@ var mutatingNameRe = regexp.MustCompile(`^(?:create|new|make|init|add|insert|put
 
 // IsMutatingName reports whether a command name is a state-changing verb.
 func IsMutatingName(name string) bool {
-	return mutatingNameRe.MatchString(strings.ToLower(name))
+	return matchesNameOrVerb(mutatingNameRe, strings.ToLower(name))
 }
 
 // configFlagRe matches flags that select configuration, credentials or

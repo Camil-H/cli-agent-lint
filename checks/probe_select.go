@@ -47,6 +47,13 @@ func isProbeSafe(idx *discovery.CommandIndex, cmd *discovery.Command) bool {
 		if unsafeProbeNameRe.MatchString(lower) || discovery.IsMutatingName(lower) {
 			return false
 		}
+		// Hyphenated operation names (aws "delete-bucket", "bucket-delete"):
+		// any unsafe or mutating part makes the command unsafe to probe.
+		for _, part := range strings.FieldsFunc(lower, func(r rune) bool { return r == '-' || r == '_' }) {
+			if unsafeProbeNameRe.MatchString(part) || discovery.IsMutatingName(part) {
+				return false
+			}
+		}
 	}
 	return true
 }

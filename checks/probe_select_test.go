@@ -471,3 +471,27 @@ func TestPV3_Mock_NilIndex_UsesHelp(t *testing.T) {
 		t.Fatalf("expected pass via --help, got %s (%v): %s", r.Status, m.calls, r.Detail)
 	}
 }
+
+func TestIsProbeSafe_HyphenatedOperations(t *testing.T) {
+	mk := func(path ...string) *discovery.Command {
+		return &discovery.Command{Name: path[len(path)-1], FullPath: path}
+	}
+	root := mk("aws")
+	unsafe := []*discovery.Command{
+		mk("aws", "s3api", "delete-bucket"),
+		mk("aws", "s3api", "bucket-delete"),
+		mk("aws", "ec2", "terminate-instances"),
+		mk("aws", "iam", "create-user"),
+	}
+	safe := mk("aws", "s3api", "list-objects")
+	root.Subcommands = append(unsafe, safe)
+	idx := discovery.NewIndex(root)
+	for _, c := range unsafe {
+		if isProbeSafe(idx, c) {
+			t.Errorf("%v must not be probed", c.FullPath)
+		}
+	}
+	if !isProbeSafe(idx, safe) {
+		t.Errorf("%v should be safe to probe", safe.FullPath)
+	}
+}

@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"sync"
 	"time"
@@ -59,6 +60,10 @@ func (r *Runner) Run(ctx context.Context, progressFn ProgressFunc) (*report.Repo
 	})
 	if err != nil {
 		return nil, err
+	}
+	if tree.Omitted > 0 {
+		progressFn("discovery-sampled", tree.Omitted, 0,
+			fmt.Sprintf("large CLI: %d subcommands were sampled out and not inspected", tree.Omitted))
 	}
 
 	// Pre-computed index for O(1) lookups in checks.
