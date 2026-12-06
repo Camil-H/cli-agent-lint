@@ -20,6 +20,10 @@ var bufPool = sync.Pool{
 // 10 MiB cap prevents unbounded memory growth from misbehaving target CLIs.
 const maxOutputBytes = 10 * 1024 * 1024
 
+// waitDelay bounds how long Run waits for stdout/stderr to close after the
+// target exits or times out. Variable so tests can shorten it.
+var waitDelay = time.Second
+
 var sensitiveEnvPrefixes = []string{
 	// Cloud providers
 	"AWS_SECRET",
@@ -187,6 +191,14 @@ func (p *Prober) Run(ctx context.Context, opts Opts) (*Result, error) {
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, p.targetPath, opts.Args...)
+	// On timeout, kill the whole process group rather than just the direct
+	// child: grandchildren that inherited stdout/stderr would otherwise keep
+	// the pipes open and make Wait block well past the deadline.
+	cmd.Cancel = func() error { return killProcessGroup(cmd.Process.Pid) }
+	// Bound how long Wait may block on I/O after the process exits or the
+	// context is done (e.g. a child that escaped the process group still
+	// holds the pipes).
+	cmd.WaitDelay = waitDelay
 
 	cmd.SysProcAttr = sysProcAttr()
 
@@ -226,10 +238,21 @@ func (p *Prober) Run(ctx context.Context, opts Opts) (*Result, error) {
 
 	if ctx.Err() == context.DeadlineExceeded {
 		result.TimedOut = true
-		if cmd.Process != nil {
-			if err := killProcessGroup(cmd.Process.Pid); err != nil {
-				return result, fmt.Errorf("kill process group %d: %w", cmd.Process.Pid, err)
-			}
+		// Cancel already signalled the group; repeat it to catch anything
+		// spawned in between. The group may already be gone, which
+		// killProcessGroup treats as success.
+		if err := killLeftovers(cmd.Process.Pid); err != nil {
+			return result, fmt.Errorf("kill process group %d: %w", cmd.Process.Pid, err)
+		}
+		return result, nil
+	}
+
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// The target exited but a background child kept stdout/stderr open.
+		// Its exit status is still valid; clean up the stragglers and carry on.
+		_ = killLeftovers(cmd.Process.Pid)
+		if cmd.ProcessState != nil {
+			result.ExitCode = cmd.ProcessState.ExitCode()
 		}
 		return result, nil
 	}
