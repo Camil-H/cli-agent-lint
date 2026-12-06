@@ -33,10 +33,23 @@ One-time setup — add the signing key and repository:
 ```bash
 sudo install -d -m 0755 /etc/apt/keyrings
 curl -fsSL https://camilharoune.com/apt/pubkey.gpg \
-  | sudo gpg --dearmor -o /etc/apt/keyrings/cli-agent-lint.gpg
+  | sudo gpg --dearmor --yes -o /etc/apt/keyrings/cli-agent-lint.gpg
 echo "deb [signed-by=/etc/apt/keyrings/cli-agent-lint.gpg] https://camilharoune.com/apt stable main" \
   | sudo tee /etc/apt/sources.list.d/cli-agent-lint.list
 ```
+
+The repository is signed with this RSA-4096 key (expires 2028-12-04):
+
+```
+1AD4 F1FF D3B1 6333 1C0A  E25B A241 46B1 FB14 42AD
+```
+
+Check it with `gpg --show-keys /etc/apt/keyrings/cli-agent-lint.gpg`.
+
+> **Signing key changed in December 2026.** If you set up the repository before then and
+> `apt-get update` reports `NO_PUBKEY A24146B1FB1442AD`, re-run the `curl … | sudo gpg --dearmor --yes …`
+> command above to replace the old keyring file. The old Ed25519 key
+> (`7E07 7236 AF2B A9DB E4D7  F183 7D57 F955 AA72 A53D`) is retired.
 
 Install (and pick up future updates with `apt upgrade`):
 
