@@ -13,6 +13,7 @@ Usage:
 
 Available Commands:
   create   Create an item
+  list     List items
   setup    Initial setup
 
 Flags:
@@ -30,6 +31,13 @@ HELP
     echo -n "Enter item name: "
     read -r name
     echo "Created: $name"
+    exit 0
+    ;;
+
+  list)
+    echo -n "Select a project: "
+    read -r project
+    echo "Items in $project: none"
     exit 0
     ;;
 

@@ -157,6 +157,11 @@ var (
 	// promptTrailerRe matches a line ending the way prompts do; only applied
 	// when the stream does not end with a newline (the cursor waits there).
 	promptTrailerRe = regexp.MustCompile(`[:?›>]\s*$`)
+	// promptInlineRe matches a selection/input prompt at the start of a line,
+	// even when more output follows on that line. With stdin at EOF, a CLI
+	// that prompts anyway prints "Select a project: " and then carries on,
+	// so the prompt is no longer the last line of output.
+	promptInlineRe = regexp.MustCompile(`(?im)^[ \t]*(?:\?[ \t]*)?(?:please[ \t]+)?(?:select|choose|pick|specify|provide)\b[^\n]{0,80}?[:?](?:[ \t]+\S|[ \t]*$)`)
 	// flagHintRe matches a flag suggestion such as "--project" in an error.
 	flagHintRe = regexp.MustCompile(`(?:^|\s|\()--[a-zA-Z][\w-]*`)
 )
@@ -195,7 +200,7 @@ func detectPrompt(res *probe.Result) bool {
 		return true
 	}
 	combined := res.StdoutStr() + "\n" + res.StderrStr()
-	if promptConfirmRe.MatchString(combined) {
+	if promptConfirmRe.MatchString(combined) || promptInlineRe.MatchString(combined) {
 		return true
 	}
 	if promptKeywordRe.MatchString(combined) {

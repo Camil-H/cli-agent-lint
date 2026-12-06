@@ -253,6 +253,31 @@ func TestNoJSONCLI(t *testing.T) {
 	}
 }
 
+func TestInteractiveCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+
+	stdout, stderr, err := runBinary("check", "./testdata/fake-cli/interactive-cli.sh", "--output", "json")
+	if err != nil {
+		t.Logf("stderr: %s", stderr)
+		if stdout == "" {
+			t.Fatalf("interactive-cli check produced no stdout; error: %v", err)
+		}
+	}
+
+	report := parseJSON(t, stdout)
+
+	// FS-3 must catch the read-only "list" command prompting with stdin at EOF.
+	fs3 := getCheckByID(t, report, "FS-3")
+	if fs3 == nil {
+		t.Fatal("FS-3 check not found in report")
+	}
+	if status, _ := fs3["status"].(string); status != "fail" {
+		t.Errorf("expected FS-3 status 'fail' for interactive-cli, got %q (%v)", status, fs3["detail"])
+	}
+}
+
 func TestNoisyCLI(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")

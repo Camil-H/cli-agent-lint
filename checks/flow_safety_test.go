@@ -963,3 +963,24 @@ func TestSD7_TimeoutSkips(t *testing.T) {
 		t.Errorf("expected skip on timeout, got %s: %s", res.Status, res.Detail)
 	}
 }
+
+func TestDetectPrompt_InlinePromptFollowedByOutput(t *testing.T) {
+	cases := []struct {
+		stdout string
+		exit   int
+		want   bool
+	}{
+		{"Select a project: Items in : none\n", 0, true},
+		{"? Choose a region: us-east-1\n", 0, true},
+		{"Please specify a name: \n", 1, true},
+		{"Type: file\nName: report.txt\n", 0, false},
+		{"Selecting defaults\nItems: 3\n", 0, false},
+		{"ID   NAME\n1    select-all\n", 0, false},
+	}
+	for _, tc := range cases {
+		res := &probe.Result{Stdout: []byte(tc.stdout), ExitCode: tc.exit}
+		if got := detectPrompt(res); got != tc.want {
+			t.Errorf("detectPrompt(%q) = %v, want %v", tc.stdout, got, tc.want)
+		}
+	}
+}
