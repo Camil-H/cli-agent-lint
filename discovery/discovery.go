@@ -22,6 +22,9 @@ type Flag struct {
 	ValueType   string   // e.g. "string", "bool", "int"
 	EnumValues  []string // e.g. ["json", "text"]
 	Required    bool
+	// Negatable is true when help shows the flag as --[no-]name, meaning both
+	// --name and --no-name are accepted. Name holds the positive form.
+	Negatable bool
 }
 
 type Command struct {
