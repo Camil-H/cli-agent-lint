@@ -69,7 +69,6 @@ func (r *Registry) CategoryNames() []Category {
 	return cats
 }
 
-
 type Filter struct {
 	Category    Category // empty means all
 	MinSeverity *Severity

@@ -76,7 +76,6 @@ func TestRegistry_All_ReturnsCopy(t *testing.T) {
 	}
 }
 
-
 func TestRegistry_DuplicatePanics(t *testing.T) {
 	r := NewRegistry()
 	r.Register(newDummy("DUP-1", CatTokenEfficiency, Warn, Passive))

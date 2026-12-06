@@ -86,9 +86,9 @@ func TestNewReport_Mixed(t *testing.T) {
 
 func TestNewReport_SkippedExcludedFromPossible(t *testing.T) {
 	results := []*checks.Result{
-		makeResult("D1", checks.CatTokenEfficiency, checks.Fail, checks.StatusPass),  // 3/3
-		makeResult("D2", checks.CatTokenEfficiency, checks.Fail, checks.StatusSkip),  // 0/0 (excluded)
-		makeResult("D3", checks.CatFlowSafety, checks.Warn, checks.StatusPass),   // 2/2
+		makeResult("D1", checks.CatTokenEfficiency, checks.Fail, checks.StatusPass), // 3/3
+		makeResult("D2", checks.CatTokenEfficiency, checks.Fail, checks.StatusSkip), // 0/0 (excluded)
+		makeResult("D3", checks.CatFlowSafety, checks.Warn, checks.StatusPass),      // 2/2
 	}
 
 	r := NewReport(results, "/bin/test", "", time.Second)

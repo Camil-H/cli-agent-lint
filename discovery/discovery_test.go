@@ -1138,9 +1138,9 @@ func TestIsSectionHeader(t *testing.T) {
 		// Does NOT match
 		{"", false},
 		{"  --flag  description", false},      // leading whitespace trimmed, but starts with -
-		{"{foo,bar}", false},                   // starts with {
-		{"my-tool v1.0: does things.", false},  // contains digits and punctuation
-		{"123 numeric start:", true},            // ends with ":" so HasSuffix matches
+		{"{foo,bar}", false},                  // starts with {
+		{"my-tool v1.0: does things.", false}, // contains digits and punctuation
+		{"123 numeric start:", true},          // ends with ":" so HasSuffix matches
 	}
 
 	for _, tt := range tests {

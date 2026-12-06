@@ -61,7 +61,7 @@ func ParseSeverity(s string) (Severity, error) {
 type Category string
 
 const (
-	CatFlowSafety      Category = "flow-safety"
+	CatFlowSafety       Category = "flow-safety"
 	CatTokenEfficiency  Category = "token-efficiency"
 	CatSelfDescribing   Category = "self-describing"
 	CatAutomationSafety Category = "automation-safety"

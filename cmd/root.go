@@ -36,8 +36,8 @@ func NewRootCmd(opts *GlobalOptions) *cobra.Command {
 	var showVersion bool
 
 	rootCmd := &cobra.Command{
-		Use:           "cli-agent-lint",
-		Short:         "Audit CLI tools for AI agent-readiness",
+		Use:   "cli-agent-lint",
+		Short: "Audit CLI tools for AI agent-readiness",
 		Long: `Audit CLI tools for AI agent-readiness.
 
 Exit Codes:
