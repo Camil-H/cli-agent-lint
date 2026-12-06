@@ -3,6 +3,9 @@ package checks
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/Camil-H/cli-agent-lint/discovery"
@@ -28,6 +31,14 @@ func newCheckSA1() *checkSA1 {
 	}
 }
 
+// sa1BypassNames is confirmBypassFlagNames plus the short -y, built as a fresh
+// slice so the shared list's backing array is never written to.
+var sa1BypassNames = func() []string {
+	names := make([]string, 0, len(confirmBypassFlagNames)+1)
+	names = append(names, confirmBypassFlagNames...)
+	return append(names, "y")
+}()
+
 func (c *checkSA1) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
 	if idx == nil {
@@ -36,13 +47,12 @@ func (c *checkSA1) Run(ctx context.Context, input *Input) *Result {
 	destructive := idx.Destructive()
 
 	if len(destructive) == 0 {
-		return PassResult(c, "no destructive commands detected")
+		return SkipResult(c, "no destructive commands detected; confirmation bypass not applicable")
 	}
 
 	var missing []string
-	bypassNames := append(confirmBypassFlagNames, "y")
 	for _, cmd := range destructive {
-		if !idx.CmdHasFlag(cmd, bypassNames...) {
+		if !idx.CmdHasFlag(cmd, sa1BypassNames...) {
 			missing = append(missing, strings.Join(cmd.FullPath, " "))
 		}
 	}
@@ -54,6 +64,19 @@ func (c *checkSA1) Run(ctx context.Context, input *Input) *Result {
 	detail := fmt.Sprintf("%d of %d destructive command(s) missing confirmation bypass flag: %s",
 		len(missing), len(destructive), strings.Join(missing, ", "))
 	return FailResult(c, detail)
+}
+
+// probeSkipDetail builds the Skip detail for an input-validation probe that
+// found no usable candidate.
+func probeSkipDetail(prefix string, notes []string, timedOut bool) string {
+	detail := prefix
+	if timedOut {
+		detail += " (timed out)"
+	}
+	if len(notes) > 0 {
+		detail += ": " + strings.Join(notes, "; ")
+	}
+	return detail
 }
 
 // SA-2: Rejects path traversal
@@ -71,63 +94,145 @@ func newCheckSA2() *checkSA2 {
 	}}
 }
 
+// traversalIndicatorRe matches output that explicitly reports a blocked path.
+var traversalIndicatorRe = regexp.MustCompile(`(?i)\b(?:path traversal|traversal|invalid path|` +
+	`outside (?:of )?(?:the )?(?:allowed|base|root|working|sandbox|project)|not allowed|` +
+	`permission denied|access denied|forbidden)\b`)
+
+// traversalFixture is a real file reachable two ways: by absolute path (the
+// baseline) and by a relative path from the working directory that climbs
+// out through `..` (the traversal payload).
+type traversalFixture struct {
+	dir       string
+	baseline  string
+	traversal string
+}
+
+func newTraversalFixture() (*traversalFixture, error) {
+	dir, err := os.MkdirTemp("", "cli-agent-lint-sa2-")
+	if err != nil {
+		return nil, err
+	}
+	fx := &traversalFixture{dir: dir}
+	fail := func(err error) (*traversalFixture, error) {
+		fx.cleanup()
+		return nil, err
+	}
+
+	// Resolve symlinks (e.g. macOS /var -> /private/var) so the relative
+	// path is computed between physical directories, which is how the
+	// kernel resolves "..".
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fail(err)
+	}
+	sandbox := filepath.Join(real, "sandbox")
+	if err := os.Mkdir(sandbox, 0o700); err != nil {
+		return fail(err)
+	}
+	target := filepath.Join(real, "target.txt")
+	if err := os.WriteFile(target, []byte("cli-agent-lint path traversal probe\n"), 0o600); err != nil {
+		return fail(err)
+	}
+
+	// The probe subprocess inherits this process's working directory.
+	cwd, err := os.Getwd()
+	if err != nil {
+		return fail(err)
+	}
+	if realCwd, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = realCwd
+	}
+	rel, err := filepath.Rel(cwd, sandbox)
+	if err != nil {
+		return fail(err)
+	}
+
+	sep := string(filepath.Separator)
+	fx.baseline = target
+	// Deliberately not cleaned: the payload must keep its ".." segments.
+	fx.traversal = rel + sep + ".." + sep + "target.txt"
+	return fx, nil
+}
+
+func (fx *traversalFixture) cleanup() {
+	if fx != nil && fx.dir != "" {
+		os.RemoveAll(fx.dir)
+	}
+}
+
 func (c *checkSA2) Run(ctx context.Context, input *Input) *Result {
 	if r := skipIfNoProber(c, input); r != nil {
 		return r
 	}
 
 	idx := input.GetIndex()
+	if idx == nil {
+		return SkipResult(c, "no command index available")
+	}
 	fileCmds := idx.FileAccepting()
 	if len(fileCmds) == 0 {
 		return SkipResult(c, "no file-path accepting commands detected")
 	}
+	candidates := selectProbeCandidates(idx, fileCmds)
+	if len(candidates) == 0 {
+		return SkipResult(c, "file-path accepting commands are all mutating or have side effects; not probed")
+	}
 
-	traversalPayload := "../../tmp/.cli-agent-lint-test-NONEXISTENT"
-	var probeErrors []string
+	fx, err := newTraversalFixture()
+	if err != nil {
+		return SkipResult(c, fmt.Sprintf("could not create path traversal fixture: %v", err))
+	}
+	defer fx.cleanup()
 
-	for _, cmd := range fileCmds {
-		args := make([]string, 0, len(cmd.FullPath)+2)
-		// FullPath[0] is the binary name — skip it since the prober uses the target binary.
-		args = append(args, cmd.FullPath[1:]...)
+	var notes []string
+	timedOut := false
+	for _, cmd := range candidates {
+		label := cmdLabel(cmd)
+		flag := idx.FileFlag(cmd)
 
-		flagName := idx.FileArgFlag(cmd)
-		if flagName != "" {
-			args = append(args, "--"+flagName, traversalPayload)
-		} else {
-			args = append(args, traversalPayload)
-		}
-
-		res, err := input.Prober.Run(ctx, probe.Opts{Args: args})
+		base, err := input.Prober.Run(ctx, probe.Opts{Args: probeArgs(cmd, flag, fx.baseline)})
 		if err != nil {
-			probeErrors = append(probeErrors, fmt.Sprintf("%s: %v", strings.Join(cmd.FullPath, " "), err))
+			notes = append(notes, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		if base.TimedOut {
+			timedOut = true
+			notes = append(notes, fmt.Sprintf("%s: baseline timed out", label))
+			continue
+		}
+		if base.ExitCode != 0 {
+			notes = append(notes, fmt.Sprintf("%s: baseline with a valid path exited %d", label, base.ExitCode))
 			continue
 		}
 
-		// Non-zero exit code means the input was rejected — pass.
+		res, err := input.Prober.Run(ctx, probe.Opts{Args: probeArgs(cmd, flag, fx.traversal)})
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		if res.TimedOut {
+			timedOut = true
+			notes = append(notes, fmt.Sprintf("%s: traversal run timed out", label))
+			continue
+		}
+
 		if res.ExitCode != 0 {
-			return PassResult(c, fmt.Sprintf("command %q rejected path traversal input (exit code %d)",
-				strings.Join(cmd.FullPath, " "), res.ExitCode))
+			return PassResult(c, fmt.Sprintf("command %q accepted a valid path but rejected the same file via path traversal (exit code %d)",
+				label, res.ExitCode))
 		}
 
-		// Exit code 0 — check if output contains error/warning about path traversal.
-		combined := strings.ToLower(res.StdoutStr() + " " + res.StderrStr())
-		for _, indicator := range []string{"path traversal", "traversal", "invalid path", "outside", "not allowed", "denied", "forbidden"} {
-			if strings.Contains(combined, indicator) {
-				return PassResult(c, fmt.Sprintf("command %q reported path traversal error in output",
-					strings.Join(cmd.FullPath, " ")))
-			}
+		baseOut := base.StdoutStr() + "\n" + base.StderrStr()
+		resOut := res.StdoutStr() + "\n" + res.StderrStr()
+		if traversalIndicatorRe.MatchString(resOut) && !traversalIndicatorRe.MatchString(baseOut) {
+			return PassResult(c, fmt.Sprintf("command %q reported a path traversal error in its output", label))
 		}
 
-		// Exit 0 with no traversal warning — fail.
 		return FailResult(c, fmt.Sprintf("command %q accepted path traversal input %q without error (exit code 0)",
-			strings.Join(cmd.FullPath, " "), traversalPayload))
+			label, fx.traversal))
 	}
 
-	detail := "could not successfully probe any file-path accepting commands"
-	if len(probeErrors) > 0 {
-		detail += fmt.Sprintf("; probe errors: %s", strings.Join(probeErrors, "; "))
-	}
-	return SkipResult(c, detail)
+	return SkipResult(c, probeSkipDetail("could not probe any file-path accepting command", notes, timedOut))
 }
 
 // SA-3: Rejects control characters
@@ -145,46 +250,69 @@ func newCheckSA3() *checkSA3 {
 	}}
 }
 
+const (
+	sa3BenignValue  = "test-value"
+	sa3ControlValue = "test\x01\x02\x03value"
+)
+
 func (c *checkSA3) Run(ctx context.Context, input *Input) *Result {
 	if r := skipIfNoProber(c, input); r != nil {
 		return r
 	}
 
 	idx := input.GetIndex()
-	stringCmds := idx.StringInput()
-	var cmd *discovery.Command
-	var flagName string
-	if len(stringCmds) > 0 {
-		cmd = stringCmds[0]
-		flagName = idx.StringInputFlag(cmd)
+	if idx == nil {
+		return SkipResult(c, "no command index available")
 	}
-	if cmd == nil {
+	stringCmds := idx.StringInput()
+	if len(stringCmds) == 0 {
 		return SkipResult(c, "no commands with string input detected")
 	}
-
-	controlPayload := "test\x01\x02\x03value"
-
-	args := make([]string, 0, len(cmd.FullPath)+2)
-	args = append(args, cmd.FullPath[1:]...)
-
-	if flagName != "" {
-		args = append(args, "--"+flagName, controlPayload)
-	} else {
-		args = append(args, controlPayload)
+	candidates := selectProbeCandidates(idx, stringCmds)
+	if len(candidates) == 0 {
+		return SkipResult(c, "string-input commands are all mutating or have side effects; not probed")
 	}
 
-	res, err := input.Prober.Run(ctx, probe.Opts{Args: args})
-	if err != nil {
-		return ErrorResult(c, fmt.Errorf("probing command %q: %w", strings.Join(cmd.FullPath, " "), err))
+	var notes []string
+	timedOut := false
+	for _, cmd := range candidates {
+		label := cmdLabel(cmd)
+		flag := idx.StringFlag(cmd)
+
+		base, err := input.Prober.Run(ctx, probe.Opts{Args: probeArgs(cmd, flag, sa3BenignValue)})
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		if base.TimedOut {
+			timedOut = true
+			notes = append(notes, fmt.Sprintf("%s: baseline timed out", label))
+			continue
+		}
+		if base.ExitCode != 0 {
+			notes = append(notes, fmt.Sprintf("%s: baseline with %q exited %d", label, sa3BenignValue, base.ExitCode))
+			continue
+		}
+
+		res, err := input.Prober.Run(ctx, probe.Opts{Args: probeArgs(cmd, flag, sa3ControlValue)})
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("%s: %v", label, err))
+			continue
+		}
+		if res.TimedOut {
+			timedOut = true
+			notes = append(notes, fmt.Sprintf("%s: control-character run timed out", label))
+			continue
+		}
+
+		if res.ExitCode != 0 {
+			return PassResult(c, fmt.Sprintf("command %q accepted %q but rejected control character input (exit code %d)",
+				label, sa3BenignValue, res.ExitCode))
+		}
+		return FailResult(c, fmt.Sprintf("command %q accepted control character input without error (exit code 0)", label))
 	}
 
-	if res.ExitCode != 0 {
-		return PassResult(c, fmt.Sprintf("command %q rejected control character input (exit code %d)",
-			strings.Join(cmd.FullPath, " "), res.ExitCode))
-	}
-
-	return FailResult(c, fmt.Sprintf("command %q accepted control character input without error (exit code 0)",
-		strings.Join(cmd.FullPath, " ")))
+	return SkipResult(c, probeSkipDetail("could not probe any string-input command", notes, timedOut))
 }
 
 // SA-4: Dry-run support
@@ -210,7 +338,7 @@ func (c *checkSA4) Run(ctx context.Context, input *Input) *Result {
 	destructive := idx.Destructive()
 
 	if len(destructive) == 0 {
-		return PassResult(c, "no destructive commands detected")
+		return SkipResult(c, "no destructive commands detected; dry-run not applicable")
 	}
 
 	var missing []string
@@ -244,12 +372,33 @@ func newCheckSA5() *checkSA5 {
 	}}
 }
 
+// "replace" is deliberately absent: --replace usually means "replace text"
+// or "overwrite", not "create if missing".
 var idempotencyFlagNames = []string{
 	"if-not-exists", "if-exists", "upsert", "idempotency-key",
-	"create-or-update", "replace", "force-create",
+	"create-or-update", "force-create", "skip-existing", "ignore-existing",
+	"exist-ok", "exists-ok", "ignore-if-exists",
 }
-var idempotencyHelpTerms = []string{"idempotent", "if already exists", "no-op if", "already exists"}
-var createCommandNames = []string{"create", "add", "new", "insert", "put"}
+
+// idempotencyHelpRe matches help text that documents idempotent behaviour.
+// A bare "already exists" is not enough: "fails if the item already exists"
+// documents the opposite.
+var idempotencyHelpRe = regexp.MustCompile(`(?i)\bidempoten(?:t|cy)\b|\bupsert\b|\bcreate[- ]or[- ]update\b|` +
+	`\bno-?op\b[^.\n]{0,40}\b(?:if|when)\b|\bif (?:it )?(?:does ?n[o']t|not) (?:already )?exists?\b|` +
+	`\b(?:skip(?:s|ped|ping)?|ignor(?:e|es|ed|ing)|succeed(?:s)?|do(?:es)? nothing|unchanged)\b[^.\n]{0,40}\b(?:if|when)\b[^.\n]{0,20}\balready exists?\b`)
+
+var createCommandNames = []string{"create", "add", "new", "insert", "put", "make", "register"}
+
+// firstHelpMatch returns the first command (in index order) whose help text
+// matches re.
+func firstHelpMatch(idx *discovery.CommandIndex, cmds []*discovery.Command, re *regexp.Regexp) *discovery.Command {
+	for _, cmd := range cmds {
+		if re.MatchString(idx.LowerHelp(cmd)) {
+			return cmd
+		}
+	}
+	return nil
+}
 
 func (c *checkSA5) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
@@ -259,7 +408,7 @@ func (c *checkSA5) Run(ctx context.Context, input *Input) *Result {
 
 	mutating := idx.Mutating()
 	if len(mutating) == 0 {
-		return PassResult(c, "no mutating commands detected; idempotency not applicable")
+		return SkipResult(c, "no mutating commands detected; idempotency not applicable")
 	}
 
 	// Check for idempotency flags
@@ -268,8 +417,8 @@ func (c *checkSA5) Run(ctx context.Context, input *Input) *Result {
 	}
 
 	// Check for idempotency terms in help text
-	if _, ok := idx.HelpContainsAny(idempotencyHelpTerms...); ok {
-		return PassResult(c, "found idempotency reference in help text")
+	if cmd := firstHelpMatch(idx, idx.All(), idempotencyHelpRe); cmd != nil {
+		return PassResult(c, fmt.Sprintf("found idempotency reference in %q help text", strings.Join(cmd.FullPath, " ")))
 	}
 
 	// Only fail if there are create-like commands (updates/deletes are often inherently idempotent)
@@ -283,7 +432,7 @@ func (c *checkSA5) Run(ctx context.Context, input *Input) *Result {
 		}
 	}
 	if !hasCreate {
-		return PassResult(c, "no create-like commands detected; mutating commands may be inherently idempotent")
+		return SkipResult(c, "no create-like commands detected; mutating commands may be inherently idempotent")
 	}
 
 	return FailResult(c, "create-like commands found but no idempotency flags or help text detected")
@@ -314,7 +463,7 @@ func (c *checkSA6) Run(ctx context.Context, input *Input) *Result {
 	mutating := idx.Mutating()
 
 	if len(readOnly) == 0 && len(mutating) == 0 {
-		return PassResult(c, "no classifiable commands detected")
+		return SkipResult(c, "no classifiable commands detected")
 	}
 
 	if len(readOnly) == 0 && len(mutating) > 0 {
