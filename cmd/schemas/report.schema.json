@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Camil-H/cli-agent-lint/schemas/report.schema.json",
+  "title": "cli-agent-lint check report",
+  "description": "Output of `cli-agent-lint check <target> -o json`.",
+  "type": "object",
+  "required": ["version", "target", "timestamp", "duration_ms", "score", "summary", "checks", "categories"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "type": "string", "description": "Report format version." },
+    "target": { "type": "string", "description": "Path of the audited CLI." },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "duration_ms": { "type": "integer", "minimum": 0 },
+    "score": {
+      "type": "object",
+      "required": ["percentage", "grade"],
+      "additionalProperties": false,
+      "properties": {
+        "percentage": { "type": "number", "minimum": 0, "maximum": 100 },
+        "grade": {
+          "enum": ["A", "B", "C", "D", "F", "N/A"],
+          "description": "N/A when no selected check produced a gradable result."
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "description": "Counts of the checks shown in this report (after --severity).",
+      "required": ["total", "pass", "warn", "fail", "info", "skip", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "pass": { "type": "integer", "minimum": 0 },
+        "warn": { "type": "integer", "minimum": 0, "description": "Failed checks of warn severity." },
+        "fail": { "type": "integer", "minimum": 0, "description": "Failed checks of fail severity." },
+        "info": { "type": "integer", "minimum": 0, "description": "Failed checks of info severity (advisory)." },
+        "skip": { "type": "integer", "minimum": 0 },
+        "error": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "category", "severity", "status", "points", "max_points", "passive", "recommendation"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^(FS|TE|SD|SA|PV)-[0-9]+$" },
+          "name": { "type": "string" },
+          "category": { "$ref": "#/$defs/category" },
+          "severity": { "$ref": "#/$defs/severity" },
+          "status": {
+            "enum": ["pass", "fail", "warn", "info", "skip", "error"],
+            "description": "A failed check is reported as its severity when that is warn or info."
+          },
+          "points": { "type": "integer", "minimum": 0 },
+          "max_points": { "type": "integer", "minimum": 0, "description": "0 for skipped and errored checks, which are not scored." },
+          "passive": { "type": "boolean", "description": "true if the check only read help text; false if it ran the target." },
+          "recommendation": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "earned", "possible", "percentage"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "$ref": "#/$defs/category" },
+          "earned": { "type": "integer", "minimum": 0 },
+          "possible": { "type": "integer", "minimum": 0 },
+          "percentage": { "type": "number", "minimum": 0, "maximum": 100 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "category": { "enum": ["flow-safety", "token-efficiency", "self-describing", "automation-safety", "predictability"] },
+    "severity": { "enum": ["info", "warn", "fail"] }
+  }
+}

@@ -77,6 +77,7 @@ Exit Codes:
 
 	rootCmd.AddCommand(newCheckCmd(opts))
 	rootCmd.AddCommand(newChecksCmd(opts))
+	rootCmd.AddCommand(newSchemaCmd(opts))
 	rootCmd.AddCommand(newCompletionCmd(opts))
 
 	return rootCmd

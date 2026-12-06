@@ -64,6 +64,9 @@ cli-agent-lint checks
 
 # Describe a specific check
 cli-agent-lint checks TE-1
+
+# JSON Schema of the JSON output (report, or `checks` for the check list)
+cli-agent-lint schema
 ```
 
 ## What it checks

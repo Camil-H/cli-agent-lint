@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Camil-H/cli-agent-lint/schemas/checks.schema.json",
+  "title": "cli-agent-lint check list",
+  "description": "Output of `cli-agent-lint checks -o json` (an array) and `cli-agent-lint checks <id> -o json` (one item).",
+  "oneOf": [
+    { "type": "array", "items": { "$ref": "#/$defs/check" } },
+    { "$ref": "#/$defs/check" }
+  ],
+  "$defs": {
+    "check": {
+      "type": "object",
+      "required": ["id", "name", "category", "severity", "method", "recommendation"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^(FS|TE|SD|SA|PV)-[0-9]+$" },
+        "name": { "type": "string" },
+        "category": { "enum": ["flow-safety", "token-efficiency", "self-describing", "automation-safety", "predictability"] },
+        "severity": { "enum": ["info", "warn", "fail"] },
+        "method": { "enum": ["passive", "active"] },
+        "recommendation": { "type": "string" }
+      }
+    }
+  }
+}
