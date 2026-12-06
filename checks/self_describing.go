@@ -37,24 +37,29 @@ func (c *checkSD1) Run(ctx context.Context, input *Input) *Result {
 		return r
 	}
 
-	// Cross-check dependency: TE-1 must have passed.
-	so1Result := input.ResultSet.Get("TE-1")
-	if so1Result == nil || so1Result.Status != StatusPass {
-		return SkipResult(c, "skipped: no JSON output flag detected (TE-1 not passed)")
+	idx := input.GetIndex()
+	if idx == nil {
+		return SkipResult(c, "no command tree available")
 	}
 
-	flag, _ := findJSONOutputFlag(input.GetIndex())
-	if flag == nil {
-		return SkipResult(c, "skipped: could not locate JSON output flag in command tree")
+	hits := findJSONOutputFlagHits(idx)
+	if len(hits) == 0 {
+		return SkipResult(c, "skipped: no JSON output flag detected")
 	}
 
-	flagArg := buildJSONFlagArg(flag)
-
-	args := []string{flagArg, "__nonexistent__"}
-	argParts := strings.SplitN(flagArg, " ", 2)
-	if len(argParts) == 2 {
-		args = []string{argParts[0], argParts[1], "__nonexistent__"}
+	hit, ok := pickSD1ProbeTarget(idx, hits)
+	if !ok {
+		return SkipResult(c, "skipped: JSON output flag only found on mutating commands; not safe to probe")
 	}
+
+	// Probe path (without the program name), then the JSON flag, then an
+	// unknown flag to provoke a usage error.
+	args := make([]string, 0, len(hit.Cmd.FullPath)+3)
+	if len(hit.Cmd.FullPath) > 1 {
+		args = append(args, hit.Cmd.FullPath[1:]...)
+	}
+	args = append(args, buildJSONFlagArg(hit.Flag)...)
+	args = append(args, sd1InvalidFlag)
 
 	result, err := input.Prober.Run(ctx, probe.Opts{
 		Args: args,
@@ -62,35 +67,111 @@ func (c *checkSD1) Run(ctx context.Context, input *Input) *Result {
 	if err != nil {
 		return ErrorResult(c, fmt.Errorf("running with JSON flag: %w", err))
 	}
+	if result.TimedOut {
+		return SkipResult(c, fmt.Sprintf("skipped: probe %q timed out", strings.Join(args, " ")))
+	}
 
 	stderr := result.StderrStr()
 	if stderr == "" {
-		return FailResult(c, "no stderr output when running with JSON flag and invalid subcommand")
+		return FailResult(c, fmt.Sprintf("no stderr output for %q", strings.Join(args, " ")))
 	}
 
-	var parsed map[string]interface{}
-	if err := json.Unmarshal([]byte(stderr), &parsed); err != nil {
+	values := parseJSONValues(stderr)
+	if len(values) == 0 {
 		return FailResult(c, fmt.Sprintf("stderr is not valid JSON: %s", truncate(stderr, 200)))
 	}
-
-	_, hasError := parsed["error"]
-	_, hasMessage := parsed["message"]
-	if hasError || hasMessage {
-		return PassResult(c, "stderr contains structured JSON error with error/message field")
+	for _, v := range values {
+		if jsonHasErrorField(v) {
+			return PassResult(c, "stderr contains structured JSON error with error/message field")
+		}
 	}
 
 	return FailResult(c, fmt.Sprintf("stderr is valid JSON but lacks 'error' or 'message' field: %s", truncate(stderr, 200)))
 }
 
-// buildJSONFlagArg returns the CLI argument to enable JSON output,
-// e.g. "--output=json", "--format=json", or "--json".
-func buildJSONFlagArg(f *discovery.Flag) string {
-	switch f.Name {
-	case "json":
-		return "--json"
-	default:
-		return fmt.Sprintf("--%s=json", f.Name)
+// sd1InvalidFlag is an unknown flag used to provoke a usage error. A flag is
+// safer than a bogus positional, which some commands would act upon.
+const sd1InvalidFlag = "--cli-agent-lint-nonexistent-flag"
+
+// pickSD1ProbeTarget chooses which JSON-flag hit to probe: the root command if
+// it has the flag, otherwise the first non-mutating command carrying it.
+func pickSD1ProbeTarget(idx *discovery.CommandIndex, hits []discovery.FlagHit) (discovery.FlagHit, bool) {
+	for _, h := range hits {
+		if len(h.Cmd.FullPath) <= 1 {
+			return h, true
+		}
 	}
+	unsafe := make(map[*discovery.Command]bool)
+	for _, cmd := range idx.Mutating() {
+		unsafe[cmd] = true
+	}
+	for _, cmd := range idx.Destructive() {
+		unsafe[cmd] = true
+	}
+	for _, h := range hits {
+		if !unsafe[h.Cmd] && !h.Cmd.IsMutating && !h.Cmd.IsDestructive {
+			return h, true
+		}
+	}
+	return discovery.FlagHit{}, false
+}
+
+// buildJSONFlagArg returns the CLI arguments that enable JSON output,
+// e.g. ["--output=json"], ["--json"], or ["-o", "json"] for short-only flags.
+func buildJSONFlagArg(f *discovery.Flag) []string {
+	switch strings.ToLower(f.Name) {
+	case "json", "json-output":
+		return []string{"--" + f.Name}
+	case "", "o":
+		short := f.ShortName
+		if short == "" {
+			short = f.Name
+		}
+		return []string{"-" + short, "json"}
+	default:
+		return []string{fmt.Sprintf("--%s=json", f.Name)}
+	}
+}
+
+// parseJSONValues decodes s as a single JSON document, or failing that as
+// NDJSON (one value per line, non-JSON lines ignored).
+func parseJSONValues(s string) []interface{} {
+	var whole interface{}
+	if err := json.Unmarshal([]byte(s), &whole); err == nil {
+		return []interface{}{whole}
+	}
+	var values []interface{}
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || (line[0] != '{' && line[0] != '[') {
+			continue
+		}
+		var v interface{}
+		if err := json.Unmarshal([]byte(line), &v); err == nil {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
+// jsonHasErrorField reports whether v is an object (or an array containing an
+// object) with an error/message-style field.
+func jsonHasErrorField(v interface{}) bool {
+	switch t := v.(type) {
+	case map[string]interface{}:
+		for _, k := range []string{"error", "errors", "message", "msg"} {
+			if _, ok := t[k]; ok {
+				return true
+			}
+		}
+	case []interface{}:
+		for _, e := range t {
+			if jsonHasErrorField(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SD-2: Version output is parseable
@@ -112,8 +193,12 @@ func newCheckSD2() *checkSD2 {
 	}
 }
 
-var semverRe = regexp.MustCompile(`v?(\d+\.\d+\.\d+)(?:[-+][a-zA-Z0-9.]+)*`)
+// semverRe accepts X.Y.Z and X.Y versions (e.g. jq-1.7), with optional
+// pre-release/build suffixes.
+var semverRe = regexp.MustCompile(`v?(\d+\.\d+(?:\.\d+)?)(?:[-+][a-zA-Z0-9.]+)*`)
 var versionWordRe = regexp.MustCompile(`(?i)\bversion\b`)
+
+const versionSeparators = "/,:- \t\n\r"
 
 func (c *checkSD2) Run(ctx context.Context, input *Input) *Result {
 	if r := skipIfNoProber(c, input); r != nil {
@@ -148,10 +233,10 @@ func (c *checkSD2) Run(ctx context.Context, input *Input) *Result {
 		cleaned = strings.ReplaceAll(cleaned, progName, "")
 	}
 
-	cleaned = strings.TrimSpace(cleaned)
-	cleaned = strings.Trim(cleaned, "/ \t\n\r")
+	// Strip separators left behind by forms like "prog, version 1.2.3"
+	// (Click) or "jq-1.7".
 	cleaned = versionWordRe.ReplaceAllString(cleaned, "")
-	cleaned = strings.TrimSpace(cleaned)
+	cleaned = strings.Trim(cleaned, versionSeparators)
 
 	if cleaned == "" {
 		return PassResult(c, match)
@@ -179,6 +264,12 @@ func newCheckSD3() *checkSD3 {
 	}
 }
 
+// completionNames are subcommand names that provide shell completions
+// (Cobra's "completion", Typer/Click's "install-completion"/"show-completion").
+var completionNames = []string{"completion", "completions", "install-completion", "show-completion"}
+
+var completionFlagNames = []string{"generate-completion", "completion", "completions", "install-completion", "show-completion"}
+
 func (c *checkSD3) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
 	if idx == nil {
@@ -186,14 +277,17 @@ func (c *checkSD3) Run(ctx context.Context, input *Input) *Result {
 	}
 
 	var found []string
-	for _, name := range []string{"completion", "completions"} {
+	for _, name := range completionNames {
 		for _, cmd := range idx.CommandsByName(name) {
 			found = append(found, strings.Join(cmd.FullPath, " "))
 		}
 	}
 
-	if idx.HasFlag("generate-completion", "completions") {
-		found = append(found, "--generate-completion / --completions flag")
+	for _, hit := range idx.FindFlagAll(completionFlagNames...) {
+		if hit.Flag.Name == "" {
+			continue
+		}
+		found = append(found, fmt.Sprintf("%s flag on %q", flagDisplay(hit.Flag), strings.Join(hit.Cmd.FullPath, " ")))
 	}
 
 	if len(found) > 0 {
@@ -222,6 +316,10 @@ func newCheckSD4() *checkSD4 {
 	}
 }
 
+// schemaHelpRe matches help text that points at machine-readable command
+// schemas, not incidental uses of the word "schema" (e.g. database schemas).
+var schemaHelpRe = regexp.MustCompile(`(?i)(?:--schema\b|--describe\b|\bjson[ -]schema\b)`)
+
 func (c *checkSD4) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
 	if idx == nil {
@@ -230,20 +328,22 @@ func (c *checkSD4) Run(ctx context.Context, input *Input) *Result {
 
 	var found []string
 
-	for _, name := range []string{"schema", "describe", "api", "checks", "inspect"} {
+	for _, name := range []string{"schema", "describe"} {
 		for _, cmd := range idx.CommandsByName(name) {
 			found = append(found, strings.Join(cmd.FullPath, " "))
 		}
 	}
 
 	for _, hit := range idx.FindFlagAll("describe", "schema") {
+		if hit.Flag.Name == "" {
+			continue
+		}
 		found = append(found, fmt.Sprintf("%s has --describe/--schema flag", strings.Join(hit.Cmd.FullPath, " ")))
 	}
 
 	for _, cmd := range idx.All() {
-		h := idx.LowerHelp(cmd)
-		if strings.Contains(h, "schema") || strings.Contains(h, "introspection") {
-			found = append(found, fmt.Sprintf("%s help mentions schema/introspection", strings.Join(cmd.FullPath, " ")))
+		if m := schemaHelpRe.FindString(cmd.RawHelp); m != "" {
+			found = append(found, fmt.Sprintf("%s help mentions %q", strings.Join(cmd.FullPath, " "), strings.TrimSpace(m)))
 		}
 	}
 
@@ -281,6 +381,57 @@ func newCheckSD5() *checkSD5 {
 	}
 }
 
+// resolvePath makes p absolute and resolves symlinks, falling back to the
+// cleaned input when resolution fails.
+func resolvePath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return filepath.Clean(p)
+}
+
+// sd5SearchDirs returns the directories that may hold context files for the
+// binary at targetPath: its own directory and that directory's parent (the
+// project root for layouts like <project>/bin/tool). Symlinks are resolved
+// first, so a binary linked into ~/bin is looked up where it really lives.
+// $HOME and generic bin parents (/, /usr, ~/.local, ~/go, ~/.cargo, ...) are
+// never searched: a ~/.claude or ~/CLAUDE.md there belongs to the user, not
+// to the tool.
+func sd5SearchDirs(targetPath string) []string {
+	exclude := map[string]bool{
+		"/":               true,
+		"/usr":            true,
+		"/usr/local":      true,
+		"/opt":            true,
+		"/opt/homebrew":   true,
+		"/opt/local":      true,
+		"/home/linuxbrew": true,
+		"/snap":           true,
+		"/nix":            true,
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, h := range []string{filepath.Clean(home), resolvePath(home)} {
+			exclude[h] = true
+			for _, sub := range []string{".local", "go", ".cargo", ".npm-global", ".bun", ".deno", ".volta", ".asdf", ".nix-profile"} {
+				exclude[filepath.Join(h, sub)] = true
+			}
+		}
+	}
+
+	targetDir := filepath.Dir(resolvePath(targetPath))
+	var dirs []string
+	if !exclude[targetDir] {
+		dirs = append(dirs, targetDir)
+	}
+	if parentDir := filepath.Dir(targetDir); parentDir != targetDir && !exclude[parentDir] {
+		dirs = append(dirs, parentDir)
+	}
+	return dirs
+}
+
 func (c *checkSD5) Run(ctx context.Context, input *Input) *Result {
 	if input.Tree == nil {
 		return SkipResult(c, "no command tree available")
@@ -291,12 +442,7 @@ func (c *checkSD5) Run(ctx context.Context, input *Input) *Result {
 		return SkipResult(c, "no target path available")
 	}
 
-	targetDir := filepath.Dir(targetPath)
-	parentDir := filepath.Dir(targetDir)
-	searchDirs := []string{targetDir}
-	if parentDir != targetDir {
-		searchDirs = append(searchDirs, parentDir)
-	}
+	searchDirs := sd5SearchDirs(targetPath)
 
 	candidates := []string{
 		"AGENTS.md",
@@ -362,7 +508,9 @@ func newCheckSD6() *checkSD6 {
 	}
 }
 
-var exampleSectionRe = regexp.MustCompile(`(?m)^(?:Examples?|EXAMPLES?|Usage [Ee]xamples?):?\s*$`)
+// exampleSectionRe matches an Examples section header in any case, optionally
+// indented (e.g. "Examples:", "  examples:", "EXAMPLES", "Usage examples:").
+var exampleSectionRe = regexp.MustCompile(`(?mi)^[ \t]*(?:usage[ \t]+)?examples?[ \t]*:?[ \t]*$`)
 
 func (c *checkSD6) Run(ctx context.Context, input *Input) *Result {
 	idx := input.GetIndex()
@@ -398,7 +546,10 @@ func newCheckSD7() *checkSD7 {
 	}
 }
 
-var actionablePatterns = regexp.MustCompile(`(?i)(did you mean|try |run |use |see |hint:|suggestion:|usage:|available commands|valid|possible)`)
+// actionablePatterns matches guidance in an error message. Terms are
+// word-bounded so "invalid", "because", "rerun" and "retry" don't count; "run"
+// and "use" only count when followed by a quoted command or a flag.
+var actionablePatterns = regexp.MustCompile(`(?i)(?:\bdid you mean\b|\btry\b|\bsee\b|\bhint:|\bsuggestion:|\busage:|\bavailable (?:sub)?commands\b|\bvalid (?:values|commands|subcommands|options|choices|arguments)\b|\bpossible (?:values|commands)\b|\brun\s+['"` + "`" + `]|\buse\s+(?:['"` + "`" + `]|--?[a-z]))`)
 
 func (c *checkSD7) Run(ctx context.Context, input *Input) *Result {
 	if r := skipIfNoProber(c, input); r != nil {
@@ -428,6 +579,14 @@ func (c *checkSD7) Run(ctx context.Context, input *Input) *Result {
 
 const maxSubcommandsPerLevel = 15
 
+// autoGeneratedSubcommands are framework-added subcommands that don't count
+// towards fan-out.
+var autoGeneratedSubcommands = map[string]bool{
+	"help":        true,
+	"completion":  true,
+	"completions": true,
+}
+
 type checkSD8 struct {
 	BaseCheck
 }
@@ -454,7 +613,12 @@ func (c *checkSD8) Run(ctx context.Context, input *Input) *Result {
 	worstCount := 0
 
 	input.Tree.Root.Walk(func(cmd *discovery.Command) {
-		n := len(cmd.Subcommands)
+		n := 0
+		for _, sub := range cmd.Subcommands {
+			if !autoGeneratedSubcommands[strings.ToLower(sub.Name)] {
+				n++
+			}
+		}
 		if n > worstCount {
 			worstCount = n
 			worst = cmd
@@ -462,7 +626,7 @@ func (c *checkSD8) Run(ctx context.Context, input *Input) *Result {
 	})
 
 	if worstCount == 0 {
-		return PassResult(c, "no subcommands detected")
+		return SkipResult(c, "no subcommands detected; fan-out not applicable")
 	}
 
 	if worstCount > maxSubcommandsPerLevel {
