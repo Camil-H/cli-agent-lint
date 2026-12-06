@@ -1,0 +1,43 @@
+AWS()                                                                    AWS()
+
+NNAAMMEE
+       aws -
+
+DDEESSCCRRIIPPTTIIOONN
+       The AWS Command Line Interface is a unified tool to manage your AWS
+       services.
+
+SSYYNNOOPPSSIISS
+
+          aws [options] <command> <subcommand> [parameters]
+
+       Use _a_w_s _c_o_m_m_a_n_d _h_e_l_p for information on a specific command. Use _a_w_s
+       _h_e_l_p _t_o_p_i_c_s to view a list of available help topics. The synopsis for
+       each command shows its parameters and their usage. Optional parameters
+       are shown in square brackets.
+
+GGLLOOBBAALL OOPPTTIIOONNSS
+       ----ddeebbuugg (boolean)
+
+       Turn on debug logging.
+
+       ----eennddppooiinntt--uurrll (string)
+
+       Override command's default URL with the given URL.
+
+       ----nnoo--vveerriiffyy--ssssll (boolean)
+
+       By default, the AWS CLI uses SSL when communicating with AWS services.
+AAVVAAIILLAABBLLEE SSEERRVVIICCEESS
+
+       +o abuse-signal
+
+       +o accessanalyzer
+
+       +o account
+
+       +o account-access
+
+       +o account-access-runtime
+
+       +o acm

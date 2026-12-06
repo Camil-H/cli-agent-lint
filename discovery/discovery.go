@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 
 	"github.com/Camil-H/cli-agent-lint/probe"
 )
@@ -106,10 +107,7 @@ func Discover(ctx context.Context, p *probe.Prober, opts DiscoverOpts) (*Command
 		return nil, fmt.Errorf("running --help on target: %w", err)
 	}
 
-	helpText := result.StdoutStr()
-	if helpText == "" {
-		helpText = result.StderrStr()
-	}
+	helpText := helpTextOf(result)
 
 	rootName := filepath.Base(p.TargetPath())
 	root := ParseHelpOutput(helpText, rootName)
@@ -185,11 +183,20 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 				return
 			}
 
-			helpText := result.StdoutStr()
-			if helpText == "" {
-				helpText = result.StderrStr()
-			}
+			helpText := helpTextOf(result)
 			parsed := ParseHelpOutput(helpText, sub.Name)
+
+			// Some CLIs answer "<cmd> --help" with a one-line usage that points
+			// at "<prog> help <cmd>" (e.g. go). Follow that pointer once.
+			if len(parsed.Flags) == 0 && len(parsed.Subcommands) == 0 && pointsToHelpCommand(helpText, sub.FullPath[1:]) {
+				alt, altErr := p.Run(ctx, probe.Opts{Args: append([]string{"help"}, sub.FullPath[1:]...)})
+				if altErr == nil && !alt.TimedOut && alt.ExitCode == 0 {
+					if altText := helpTextOf(alt); strings.TrimSpace(altText) != "" {
+						helpText = altText
+						parsed = ParseHelpOutput(helpText, sub.Name)
+					}
+				}
+			}
 			results[i] = subResult{sub: sub, helpText: helpText, parsed: parsed}
 		}(i, sub)
 	}
@@ -220,6 +227,45 @@ func discoverSubcommands(ctx context.Context, p *probe.Prober, parent *Command, 
 	}
 }
 
+// helpTextOf returns the help text from a probe result: stdout, or stderr when
+// stdout is empty, with terminal overstrike formatting removed.
+func helpTextOf(result *probe.Result) string {
+	text := result.StdoutStr()
+	if text == "" {
+		text = result.StderrStr()
+	}
+	return StripOverstrike(text)
+}
+
+// StripOverstrike removes backspace overstrike sequences that man-page style
+// help uses for bold ("N\bN") and underline ("_\bN"), like `col -b`.
+func StripOverstrike(s string) string {
+	if !strings.Contains(s, "\b") {
+		return s
+	}
+	var out []rune
+	for _, r := range s {
+		if r == '\b' {
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, r)
+	}
+	return string(out)
+}
+
+// pointsToHelpCommand reports whether help text redirects to a
+// "<prog> help <subpath>" command, as in "Run 'go help build' for details."
+func pointsToHelpCommand(helpText string, subPath []string) bool {
+	if len(subPath) == 0 {
+		return false
+	}
+	want := "help " + strings.ToLower(strings.Join(subPath, " "))
+	return strings.Contains(strings.ToLower(helpText), want)
+}
+
 // ParseHelpOutput parses CLI help text and extracts commands and flags.
 // Handles Cobra, Click/Typer, argparse, and Clap formats.
 func ParseHelpOutput(helpText string, name string) *Command {
@@ -232,9 +278,10 @@ func ParseHelpOutput(helpText string, name string) *Command {
 	var sectionLines []string
 
 	flushSection := func() {
+		// Flag sections are checked first: a heading such as "The build flags
+		// are shared by the build, clean, ... commands:" (go help build) names
+		// both, and its lines are flags.
 		switch {
-		case isCommandSection(currentSection):
-			cmd.Subcommands = append(cmd.Subcommands, parseCommandLines(sectionLines)...)
 		case isFlagSection(currentSection):
 			inherited := strings.Contains(strings.ToLower(currentSection), "global") ||
 				strings.Contains(strings.ToLower(currentSection), "inherited") ||
@@ -245,19 +292,42 @@ func ParseHelpOutput(helpText string, name string) *Command {
 			} else {
 				cmd.Flags = append(cmd.Flags, flags...)
 			}
+		case isCommandSection(currentSection):
+			cmd.Subcommands = append(cmd.Subcommands, parseCommandLines(sectionLines)...)
 		case isSubcommandBraceSection(currentSection):
 			cmd.Subcommands = append(cmd.Subcommands, parseBraceSubcommands(currentSection)...)
 		}
 		sectionLines = nil
 	}
 
+	prevLine := "" // previous line, raw; "" after a blank line
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
 
-		if isSectionHeader(trimmed) {
+		if isSectionHeaderLine(line) {
+			header := trimmed
+			// A heading can wrap: "The build flags are shared by the build,
+			// clean, ... run,\nand test commands:" (go help build). Join an
+			// unindented prose line directly above it so the heading is
+			// classified by its full text, and drop that line from the
+			// previous section.
+			// Only a heading that starts lowercase is treated as the end of a
+			// wrapped sentence; "Manage feature flags\nCommands:" stays as is.
+			if prevLine != "" && prevLine[0] != ' ' && prevLine[0] != '\t' &&
+				unicode.IsLower([]rune(trimmed)[0]) && !isSectionHeaderLine(prevLine) {
+				header = strings.TrimSpace(prevLine) + " " + trimmed
+				if n := len(sectionLines); n > 0 && sectionLines[n-1] == prevLine {
+					sectionLines = sectionLines[:n-1]
+				}
+			}
 			flushSection()
-			currentSection = trimmed
+			currentSection = header
+			prevLine = line
 			continue
+		}
+		prevLine = line
+		if trimmed == "" {
+			prevLine = ""
 		}
 
 		if currentSection != "" {
@@ -280,6 +350,28 @@ func ParseHelpOutput(helpText string, name string) *Command {
 
 var sectionHeaderRe = regexp.MustCompile(`^[A-Z][A-Za-z /\-]+:?\s*$`)
 
+// isSectionHeaderLine reports whether a raw (untrimmed) help line starts a
+// section. Unindented lines use the general rules. Indented lines only count
+// when they end with ":" and name a known section; otherwise a wrapped
+// description such as "      API token" would be taken for a heading and the
+// flags after it lost.
+func isSectionHeaderLine(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	if raw[0] != ' ' && raw[0] != '\t' {
+		return isSectionHeader(trimmed)
+	}
+	// Indented headings must also look like headings: start with a capital
+	// and be short. Man-page prose such as "commands to add the commits:"
+	// must not start a command section.
+	if !strings.HasSuffix(trimmed, ":") || !unicode.IsUpper([]rune(trimmed)[0]) || len(strings.Fields(trimmed)) > 4 {
+		return false
+	}
+	return isCommandSection(trimmed) || isFlagSection(trimmed) || isSubcommandBraceSection(trimmed)
+}
+
 func isSectionHeader(line string) bool {
 	if line == "" {
 		return false
@@ -293,7 +385,7 @@ func isSectionHeader(line string) bool {
 
 func isCommandSection(header string) bool {
 	h := strings.ToLower(strings.TrimRight(header, ": "))
-	for _, kw := range []string{"available commands", "commands", "subcommands", "positional arguments"} {
+	for _, kw := range []string{"available commands", "commands", "subcommands", "positional arguments", "available services"} {
 		if strings.Contains(h, kw) {
 			return true
 		}
@@ -317,11 +409,56 @@ func isSubcommandBraceSection(header string) bool {
 
 // --- Command parsing ---
 
-var commandLineRe = regexp.MustCompile(`^\s{2,}(\S+)\s+(.*)$`)
+// commandLineRe matches "  name   description", indented by 2+ spaces or a
+// tab (go uses a single tab).
+var commandLineRe = regexp.MustCompile(`^(?:\t|\s{2,})(\S+)\s+(.*)$`)
+
+// bulletCommandRe matches man-page style bullet entries such as
+// "       o accessanalyzer" (aws), optionally followed by a description.
+var bulletCommandRe = regexp.MustCompile(`^\s+(?:o|\*|•|-)\s+([A-Za-z0-9][\w.:-]*)(?:\s+(.*))?$`)
+
+// indentWidth returns the visual indent of line, counting a tab as 8 columns.
+func indentWidth(line string) int {
+	w := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			w++
+		case '\t':
+			w += 8 - w%8
+		default:
+			return w
+		}
+	}
+	return w
+}
 
 func parseCommandLines(lines []string) []*Command {
+	// Entries sit at the section's smallest indent; deeper lines are wrapped
+	// descriptions (man-page definition lists put them on the next lines).
+	minIndent := -1
+	for _, line := range lines {
+		if !bulletCommandRe.MatchString(line) && !commandLineRe.MatchString(line) {
+			continue
+		}
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "{") || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "- ")) {
+			continue // argparse "{a,b}" group line or a flag, not an entry
+		}
+		if w := indentWidth(line); minIndent < 0 || w < minIndent {
+			minIndent = w
+		}
+	}
+
 	var cmds []*Command
 	for _, line := range lines {
+		if indentWidth(line) != minIndent {
+			continue
+		}
+		if b := bulletCommandRe.FindStringSubmatch(line); b != nil {
+			cmds = append(cmds, &Command{Name: b[1], Description: strings.TrimSpace(b[2])})
+			continue
+		}
 		m := commandLineRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
