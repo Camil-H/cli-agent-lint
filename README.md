@@ -105,7 +105,7 @@ Active checks execute the target CLI as a subprocess. The tool sanitizes sensiti
 | `--no-color` | Disable colored output | |
 | `--quiet, -q` | Suppress informational output | |
 | `--no-probe` | Passive checks only | |
-| `--severity` | Minimum severity to report: `info`, `warn`, `fail` | `info` |
+| `--severity` | Minimum severity to show in the report (the score always uses every check): `info`, `warn`, `fail` | `info` |
 | `--category` | Run checks from a single category | |
 | `--skip` | Skip specific check IDs (repeatable) | |
 | `--timeout` | Probe command timeout | `5s` |

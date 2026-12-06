@@ -14,6 +14,9 @@ const (
 	GradeC Grade = "C"
 	GradeD Grade = "D"
 	GradeF Grade = "F"
+	// GradeNone is used when no check produced a gradable result (every
+	// selected check was skipped or errored), so there is nothing to score.
+	GradeNone Grade = "N/A"
 )
 
 func GradeFromPercent(pct float64) Grade {
@@ -43,6 +46,8 @@ func GradeLabel(g Grade) string {
 		return "Major work needed"
 	case GradeF:
 		return "Not agent-ready"
+	case GradeNone:
+		return "No gradable checks"
 	default:
 		return ""
 	}
@@ -109,8 +114,10 @@ func NewReport(results []*checks.Result, targetPath string, targetVersion string
 
 	if r.TotalPossible > 0 {
 		r.Percent = float64(r.TotalEarned) / float64(r.TotalPossible) * 100
+		r.Grade = GradeFromPercent(r.Percent)
+	} else {
+		r.Grade = GradeNone
 	}
-	r.Grade = GradeFromPercent(r.Percent)
 
 	return r
 }
@@ -129,6 +136,7 @@ type Summary struct {
 	Pass  int
 	Warn  int
 	Fail  int
+	Info  int // failed checks whose severity is Info (advisory only)
 	Skip  int
 	Error int
 }
@@ -141,10 +149,13 @@ func (r *Report) GetSummary() Summary {
 		case checks.StatusPass:
 			s.Pass++
 		case checks.StatusFail:
-			if res.Severity == checks.Warn {
-				s.Warn++
-			} else {
+			switch res.Severity {
+			case checks.Fail:
 				s.Fail++
+			case checks.Warn:
+				s.Warn++
+			default:
+				s.Info++
 			}
 		case checks.StatusSkip:
 			s.Skip++
@@ -155,16 +166,46 @@ func (r *Report) GetSummary() Summary {
 	return s
 }
 
+// AttentionCount counts failed checks of Fail and Warn severity. Info-severity
+// failures are advisory and counted separately in Summary.Info.
 func (r *Report) AttentionCount() (total, failCount, warnCount int) {
 	for _, res := range r.Results {
-		if res.Status == checks.StatusFail {
-			total++
-			if res.Severity == checks.Fail {
-				failCount++
-			} else {
-				warnCount++
-			}
+		if res.Status != checks.StatusFail {
+			continue
 		}
+		switch res.Severity {
+		case checks.Fail:
+			failCount++
+		case checks.Warn:
+			warnCount++
+		default:
+			continue
+		}
+		total++
 	}
 	return
+}
+
+// WithMinSeverity returns a copy of the report whose Results (and per-category
+// Results) only include checks at or above min. Scores, percentages and the
+// grade are left unchanged: severity filters what is shown, not what is scored.
+func (r *Report) WithMinSeverity(min checks.Severity) *Report {
+	keep := func(in []*checks.Result) []*checks.Result {
+		out := make([]*checks.Result, 0, len(in))
+		for _, res := range in {
+			if res.Severity >= min {
+				out = append(out, res)
+			}
+		}
+		return out
+	}
+	cp := *r
+	cp.Results = keep(r.Results)
+	cp.Categories = make([]*CategoryScore, 0, len(r.Categories))
+	for _, cs := range r.Categories {
+		c := *cs
+		c.Results = keep(cs.Results)
+		cp.Categories = append(cp.Categories, &c)
+	}
+	return &cp
 }
